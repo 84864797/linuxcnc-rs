@@ -17,6 +17,9 @@ for m in (linuxcnc,rs274.glcanon,rs274.pv_cache):
     print(m.__name__,path)
     if base not in path.parents: raise SystemExit("Mixed LinuxCNC installations")
 print("Rust:",rs274.pv_cache.native()._name)
+from rs274 import pv_store
+if pv_store.backend() is None: raise SystemExit("Missing Rust geometry ABI")
+print("Storage:",type(pv_store.create()[0]).__name__)
 for row in Path('/proc/self/maps').read_text().splitlines():
     if any(x in row for x in ('/liblinuxcnc','/libnml','/libhal.so','/libpathview_cache')) and str(base) not in row:
         raise SystemExit("Unexpected system library: "+row)

@@ -9,6 +9,9 @@ arch=$(dpkg --print-architecture)
 ./debian/configure no-docs
 dpkg-checkbuilddeps -B
 python3 src/pathview/checks.py
+python3 src/pathview/store_checks.py
+rustc --edition=2021 --test src/pathview/src/lib.rs -o "$dest/test-store"
+"$dest/test-store"
 (
     cd src
     ./autogen.sh
@@ -30,8 +33,11 @@ test -x "$private/bin/rtapi_app"
 test -f "$private/lib/python/rs274/libpathview_cache.so"
 grep -q LINUXCNC_PATHVIEW "$private/lib/python/rs274/glcanon.py"
 test -n "$(find "$private/lib" -name trivkins.so -print -quit)"
+test -f "$private/lib/python/rs274/pv_store.py"
+LD_LIBRARY_PATH="$private/lib" PYTHONPATH="$private/lib/python" PV_TEST_GCODE=1 python3 src/pathview/store_checks.py --native
+LD_LIBRARY_PATH="$private/lib" PYTHONPATH="$private/lib/python" python3 src/pathview/store_bench.py 100000 > ../store-benchmark.json
 python3 src/pathview/metadata.py "$stage" "$arch"
-deb="../linuxcnc-pathview_2.9.10+pathview1_${arch}.deb"
+deb="../linuxcnc-pathview_2.9.10+pathview2_${arch}.deb"
 dpkg-deb --root-owner-group --build "$stage" "$deb"
 test "$(dpkg-deb -f "$deb" Package)" = linuxcnc-pathview
 sha256sum "$deb"

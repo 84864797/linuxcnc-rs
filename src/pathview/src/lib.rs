@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+mod store;
 // LinuxCNC PathView. A dedicated offscreen color + depth snapshot.
 // No machine state or interpreter calls. Caller owns the current GLX context.
 use std::ffi::c_void;

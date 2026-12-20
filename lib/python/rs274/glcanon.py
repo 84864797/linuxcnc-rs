@@ -20,6 +20,7 @@ from OpenGL.GL import *
 from OpenGL.GLU import *
 import math
 import hershey
+from rs274 import pv_store
 import linuxcnc
 import array
 import gcode
@@ -80,12 +81,13 @@ limiticon = array.array('B',
 class GLCanon(Translated, ArcsToSegmentsMixin):
     lineno = -1
     def __init__(self, colors, geometry, is_foam=0):
+        self.traverse, self.feed, self.arcfeed = pv_store.create()
         # traverse list of tuples - [(line number, (start position), (end position), (tlo x, tlo y, tlo z))]
-        self.traverse = []; self.traverse_append = self.traverse.append
+        self.traverse_append = self.traverse.append
         # feed list of tuples - [(line number, (start position), (end position), feedrate, (tlo x, tlo y, tlo z))]
-        self.feed = []; self.feed_append = self.feed.append
+        self.feed_append = self.feed.append
         # arcfeed list of tuples - [(line number, (start position), (end position), feedrate, (tlo x, tlo y, tlo z))]
-        self.arcfeed = []; self.arcfeed_append = self.arcfeed.append
+        self.arcfeed_append = self.arcfeed.append
         # dwell list - [line number, color, pos x, pos y, pos z, plane]
         self.dwells = []; self.dwells_append = self.dwells.append
         self.tool_list = []
@@ -179,6 +181,11 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
         self.lineno = self.state.sequence_number
 
     def draw_lines(self, lines, for_selection, j=0, geometry=None):
+        if isinstance(lines, pv_store.Segments):
+            # pydraw_lines requires a real PyList. Each row has both endpoints.
+            for batch in lines.batches():
+                linuxcnc.draw_lines(geometry or self.geometry, batch, for_selection)
+            return
         return linuxcnc.draw_lines(geometry or self.geometry, lines, for_selection)
 
     def colored_lines(self, color, lines, for_selection, j=0):
@@ -204,6 +211,9 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
         return linuxcnc.draw_dwells(self.geometry, dwells, alpha, for_selection, self.is_lathe())
 
     def calc_extents(self):
+        for group in (self.traverse, self.feed, self.arcfeed):
+            if isinstance(group, pv_store.Segments):
+                group.seal()
         # in the event of a "blank" gcode file (M2 only for example) this sets each of the extents to [0,0,0]
         # to prevent passing the very large [9e99,9e99,9e99] values and populating the gcode properties with
         # unusably large values. Some screens use the extents information to set the view distance so 0 values are preferred.
@@ -234,6 +244,9 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
     # by the current rotation_xy amount and populates self.preview_zero_rxy. Because this is
     # only used to calculate the extents and not to draw to the screen, this can all be contained in the same list.
     def unrotate_preview(self):
+        if isinstance(self.feed, pv_store.Segments):
+            self.preview_zero_rxy = pv_store.Unrotated(self)
+            return
         angle = math.radians(-self.rotation_xy)
         cos = math.cos(angle)
         sin = math.sin(angle)
@@ -350,18 +363,15 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
         glColor3f(*c)
         glBegin(GL_LINES)
         coords = []
-        for line in self.traverse:
-            if line[0] != lineno: continue
+        for line in pv_store.matches(self.traverse, lineno):
             linuxcnc.line9(geometry, line[1], line[2])
             coords.append(line[1][:3])
             coords.append(line[2][:3])
-        for line in self.arcfeed:
-            if line[0] != lineno: continue
+        for line in pv_store.matches(self.arcfeed, lineno):
             linuxcnc.line9(geometry, line[1], line[2])
             coords.append(line[1][:3])
             coords.append(line[2][:3])
-        for line in self.feed:
-            if line[0] != lineno: continue
+        for line in pv_store.matches(self.feed, lineno):
             linuxcnc.line9(geometry, line[1], line[2])
             coords.append(line[1][:3])
             coords.append(line[2][:3])

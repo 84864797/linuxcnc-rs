@@ -14,3 +14,15 @@ concurrently. Never assume third-party HAL modules or absolute paths work
 unchanged. The shared GL cache uses GLX with a double buffered, single
 sample default framebuffer and 24-bit depth. Compare the same preview with
 LINUXCNC_PATHVIEW=0. No initial file loading acceleration is claimed.
+
+PathView 2 stores feed, traverse and arcfeed in immutable Rust blocks of up
+to 4096 rows. Use LINUXCNC_PATHVIEW_STORE=0 to select upstream Python lists.
+This is independent of LINUXCNC_PATHVIEW=0, which controls the framebuffer.
+Each XYZ row uses 88 payload bytes, a block with other axes uses 184 per
+row. These are native-endian f64 records, not a persistent file format.
+pv_store.Segments is an append-only Sequence, not a mutable list.
+Only actual Python lists are passed to the upstream C++ draw_lines call.
+Rotated extents use the original gcode extension over a lazy sequence.
+Check downstream consumers for list identity, mutation or concatenation.
+The build runs Rust and native ABI tests and a separate-process 100k-row
+benchmark. Compare append, extents, lookup and peak RSS separately.

@@ -56,7 +56,7 @@ if __name__=="__main__":
     paths=audit(stage)
     relations=deps(Path("debian/control").read_text(),shared(stage))
     (stage/"DEBIAN/control").write_text(f"""Package: {NAME}
-Version: 2.9.10+pathview1
+Version: 2.9.10+pathview2
 Architecture: {sys.argv[2]}
 Maintainer: PathView Development <pathview@localhost>
 Section: misc
