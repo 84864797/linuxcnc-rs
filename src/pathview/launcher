@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+p=/opt/linuxcnc-pathview
+unset EMC2_HOME LINUXCNC_HOME LINUXCNC_RTLIB_DIR RTLIB_DIR HAL_RTLIB_DIR
+export PATH="$p/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+export LD_LIBRARY_PATH="$p/lib"
+export PYTHONPATH="$p/lib/python"
+export TCLLIBPATH="$p/lib/tcltk/linuxcnc"
+export XDG_DATA_DIRS="$p/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+if [ "${1:-}" = --pathview-check ]; then
+    exec /usr/bin/python3 - <<'PY'
+from pathlib import Path
+import linuxcnc, rs274.glcanon, rs274.pv_cache
+base=Path('/opt/linuxcnc-pathview')
+for m in (linuxcnc,rs274.glcanon,rs274.pv_cache):
+    path=Path(m.__file__).resolve()
+    print(m.__name__,path)
+    if base not in path.parents: raise SystemExit("Mixed LinuxCNC installations")
+print("Rust:",rs274.pv_cache.native()._name)
+for row in Path('/proc/self/maps').read_text().splitlines():
+    if any(x in row for x in ('/liblinuxcnc','/libnml','/libhal.so','/libpathview_cache')) and str(base) not in row:
+        raise SystemExit("Unexpected system library: "+row)
+PY
+fi
+if pgrep -x 'rtapi_app|milltask|linuxcncsvr' >/dev/null 2>&1; then
+    echo "Close the active LinuxCNC session before starting PathView." >&2
+    exit 1
+fi
+exec "$p/bin/linuxcnc" "$@"

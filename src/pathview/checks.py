@@ -36,4 +36,26 @@ class Tests(unittest.TestCase):
         self.assertEqual(draws,[3,3,3])
         self.assertTrue(c.skip)
 
+import uuid,shutil
+from metadata import audit,deps,ENTRIES
+
+class PackageTests(unittest.TestCase):
+    def test_namespace(self):
+        tree=Path.cwd()/('pvtest-'+uuid.uuid4().hex)
+        tree.mkdir()
+        self.addCleanup(shutil.rmtree,tree)
+        for f in list(ENTRIES)+["/opt/linuxcnc-pathview/bin/linuxcnc"]:
+            path=tree/f[1:]
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.touch()
+        self.assertEqual(len(audit(tree)),3)
+        (tree/"usr/bin/linuxcnc").touch()
+        with self.assertRaises(ValueError): audit(tree)
+    def test_relations(self):
+        fields="Package: linuxcnc-uspace\nDepends:\n    $"+"{shlibs:Depends},\n    python3-opengl,\n    udev\nConflicts: linuxcnc"
+        x=deps(fields,"libc6")
+        self.assertIn("python3-opengl",x)
+        self.assertNotIn("linuxcnc",x)
+        with self.assertRaises(ValueError): deps(fields,"linuxcnc-uspace")
+
 if __name__=="__main__": unittest.main()

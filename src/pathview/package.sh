@@ -1,24 +1,37 @@
 #!/bin/bash
-set -eu
+set -euo pipefail
 cd "$(dirname "$0")/../.."
-test "$(dpkg-parsechangelog -S Version)" = '1:2.9.10+pathview1'
-./debian/configure no-docs
-if ! dpkg-checkbuilddeps -B; then
-    echo 'Install the missing Debian build dependencies, then retry.'
-    echo 'From the repository root: sudo apt-get build-dep ./'
-    exit 1
-fi
-python3 src/pathview/checks.py
-dpkg-buildpackage -B -uc -us
+export PYTHON=/usr/bin/python3
+p=/opt/linuxcnc-pathview
+dest=$(mktemp -d)
+stage="$dest/pkg"
 arch=$(dpkg --print-architecture)
-deb="../linuxcnc-uspace_2.9.10+pathview1_${arch}.deb"
-test "$(dpkg-deb -f "$deb" Version)" = '1:2.9.10+pathview1'
-stage=$(mktemp -d)
-dpkg-deb -x "$deb" "$stage"
-p=$(find "$stage/usr/lib" -path '*/rs274/libpathview_cache.so' -print -quit)
-test -n "$p"
-test -f "$(dirname "$p")/pv_cache.py"
-grep -q LINUXCNC_PATHVIEW "$(dirname "$p")/glcanon.py"
-python3 -c 'import ctypes,sys; l=ctypes.CDLL(sys.argv[1]); assert l.pv_create and l.pv_copy and l.pv_free' "$p"
+./debian/configure no-docs
+dpkg-checkbuilddeps -B
+python3 src/pathview/checks.py
+(
+    cd src
+    ./autogen.sh
+    ./configure --prefix="$p" --sysconfdir="$p/etc" --with-realtime=uspace --disable-check-runtime-deps
+    make -j"${JOBS:-2}" build-software
+    make DESTDIR="$dest/install" SITEPY="$p/lib/python" SETUID='install -m 0755' install-software
+)
+mkdir -p "$stage/opt" "$stage/DEBIAN"
+cp -a "$dest/install$p" "$stage/opt/"
+install -Dm755 src/pathview/launcher "$stage/usr/bin/linuxcnc-pathview"
+install -Dm644 src/pathview/linuxcnc-pathview.desktop "$stage/usr/share/applications/linuxcnc-pathview.desktop"
+desktop-file-validate "$stage/usr/share/applications/linuxcnc-pathview.desktop"
+private="$stage$p"
+mkdir -p "$private/share/doc/linuxcnc/examples"
+cp -a configs "$private/share/doc/linuxcnc/examples/sample-configs"
+install -m644 debian/copyright "$private/share/doc/linuxcnc/copyright"
+test -x "$private/bin/linuxcnc"
+test -x "$private/bin/rtapi_app"
+test -f "$private/lib/python/rs274/libpathview_cache.so"
+grep -q LINUXCNC_PATHVIEW "$private/lib/python/rs274/glcanon.py"
+test -n "$(find "$private/lib" -name trivkins.so -print -quit)"
+python3 src/pathview/metadata.py "$stage" "$arch"
+deb="../linuxcnc-pathview_2.9.10+pathview1_${arch}.deb"
+dpkg-deb --root-owner-group --build "$stage" "$deb"
+test "$(dpkg-deb -f "$deb" Package)" = linuxcnc-pathview
 sha256sum "$deb"
-echo "Package extracted for inspection at $stage"

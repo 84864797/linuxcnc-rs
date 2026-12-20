@@ -1,18 +1,16 @@
-# PathView · LinuxCNC 2.9.10
+# LinuxCNC PathView 2.9.10
 
-Experimental downstream build. Only the shared GlCanonDraw program pass changes.
-The normal Debian package includes pv_cache.py and libpathview_cache.so.
-The cache is enabled by default. LINUXCNC_PATHVIEW=0 forces stock drawing.
-No INI keys, HAL pins, motion code, interpreter or original configuration files are changed.
+Use bash src/pathview/package.sh on a clean Debian 12 build host with all
+build dependencies. The downstream package is linuxcnc-pathview. Normal
+upstream dpkg-buildpackage targets are NOT the parallel package recipe.
+Only the tree under /opt/linuxcnc-pathview and two dedicated public entry
+points are included. No system library registration, stock config edits,
+package conflicts or privileged helpers are added. For simulation testing
+only. The launcher uses private Python, Tcl and library paths in its process.
 
-Build on Debian 12 with bash src/pathview/package.sh from a branch prepared
-by create-branch.sh. Test on an isolated simulation machine first. Compare
-the same configuration in both modes. Verify rapids, line selection, live
-plot, reload, extents, view changes, machine offsets and tool occlusion.
-Look for [PathView2910] hits on stderr. Unsupported buffers, grids or
-transparency use the original lists. The cache needs a GLX context with a
-single-sample double buffered default framebuffer and 24-bit depth.
-It does not accelerate initial parsing or replace GLCanon geometry storage.
-No claim of compatibility with all frontends or custom configurations.
-When distributing a build, include corresponding full source, patches,
-build scripts and the upstream license notices.
+Run linuxcnc-pathview --pathview-check to verify module resolution, then
+test with copies of the official sim configs. Never run two controllers
+concurrently. Never assume third-party HAL modules or absolute paths work
+unchanged. The shared GL cache uses GLX with a double buffered, single
+sample default framebuffer and 24-bit depth. Compare the same preview with
+LINUXCNC_PATHVIEW=0. No initial file loading acceleration is claimed.
