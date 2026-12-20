@@ -14,7 +14,7 @@ python3 src/pathview/checks.py
     ./autogen.sh
     ./configure --prefix="$p" --sysconfdir="$p/etc" --with-realtime=uspace --disable-check-runtime-deps
     make -j"${JOBS:-2}" build-software
-    make DESTDIR="$dest/install" SITEPY="$p/lib/python" SETUID='install -m 0755' install-software
+    make INSTALL=install DESTDIR="$dest/install" SITEPY="$p/lib/python" SETUID='install -m 0755' install-software
 )
 mkdir -p "$stage/opt" "$stage/DEBIAN"
 cp -a "$dest/install$p" "$stage/opt/"
