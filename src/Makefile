@@ -524,7 +524,12 @@ TARGETS += ../bin/halshow
 	$(Q)chmod +x $@
 
 # And make userspace depend on $(TARGETS)
-userspace: $(TARGETS)
+# PathView is built into the regular user-space install. No Cargo downloads.
+PV_CACHE := ../lib/python/rs274/libpathview_cache.so
+$(PV_CACHE): pathview/src/lib.rs
+	rustc --edition=2021 --crate-type cdylib --crate-name pathview_cache -C opt-level=3 -o $@ $<
+
+userspace: $(TARGETS) $(PV_CACHE)
 
 pythonclean:
 	rm -f $(PYTARGETS)
@@ -770,7 +775,7 @@ install-kernel-indep: install-dirs
 	$(FILE) ../src/hal/drivers/mesa-hostmot2/modbus/*.tmpl  $(DESTDIR)$(prefix)/share/linuxcnc/
 
 install-kernel-indep: install-python
-install-python: install-dirs
+install-python: install-dirs $(PV_CACHE)
 	$(DIR) $(DESTDIR)$(SITEPY) $(DESTDIR)$(SITEPY)/rs274
 	$(DIR) $(DESTDIR)$(SITEPY)/touchy
 	$(DIR) $(DESTDIR)$(SITEPY)/gscreen
@@ -795,6 +800,7 @@ install-python: install-dirs
 	$(DIR) $(DESTDIR)$(SITEPY)/plasmac
 	$(FILE) ../lib/python/*.py ../lib/python/*.so $(DESTDIR)$(SITEPY)
 	$(FILE) ../lib/python/rs274/*.py $(DESTDIR)$(SITEPY)/rs274
+	$(FILE) $(PV_CACHE) $(DESTDIR)$(SITEPY)/rs274
 	$(FILE) ../lib/python/touchy/*.py $(DESTDIR)$(SITEPY)/touchy
 	$(FILE) ../lib/python/gscreen/*.py $(DESTDIR)$(SITEPY)/gscreen
 	$(FILE) ../lib/python/qtvcp/*.{py,ui,txt} $(DESTDIR)$(SITEPY)/qtvcp

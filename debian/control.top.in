@@ -7,6 +7,7 @@ Uploaders:
     Sebastian Kuzminsky <seb@highlab.com>,
     Andy Pugh <andy@bodgesoc.org>
 Build-Depends:
+    rustc (>= 1.63),
     @DEBHELPER@,
     @PYTHON_PACKAGING_DEPENDS@,
     @KERNEL_DEPENDS_BUILD@,

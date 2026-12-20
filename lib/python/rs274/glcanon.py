@@ -612,7 +612,14 @@ class GlCanonDraw:
             gen(base)
         return self._dlists[name][0]
 
+    def _invalidate_pathview(self):
+        cache = getattr(self, '_pathview', None)
+        if cache is not None:
+            cache.key = None
+
     def stale_dlist(self, name):
+        if name in ('program_rapids','program_norapids'):
+            self._invalidate_pathview()
         if name not in self._dlists: return
         base, count = self._dlists.pop(name)
         glDeleteLists(base, count)
@@ -1201,9 +1208,24 @@ class GlCanonDraw:
                 glEnable(GL_BLEND)
                 glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
 
-            if self.get_show_rapids():
-                glCallList(self.dlist('program_rapids', gen=self.make_main_list))
-            glCallList(self.dlist('program_norapids', gen=self.make_main_list))
+            if os.environ.get("LINUXCNC_PATHVIEW", "1") != "0":
+                names = ['program_norapids']
+                if self.get_show_rapids():
+                    names.insert(0, 'program_rapids')
+                if any(n not in self._dlists for n in names):
+                    self._invalidate_pathview()
+                ids = tuple(self.dlist(n, gen=self.make_main_list) for n in names)
+                try:
+                    from rs274 import pv_cache
+                except ImportError:
+                    pv_cache = None
+                if pv_cache is None or not pv_cache.program(self, ids):
+                    for ident in ids:
+                        glCallList(ident)
+            else:
+                if self.get_show_rapids():
+                    glCallList(self.dlist('program_rapids', gen=self.make_main_list))
+                glCallList(self.dlist('program_norapids', gen=self.make_main_list))
             glCallList(self.dlist('highlight'))
 
             if self.get_program_alpha():
@@ -1931,6 +1953,7 @@ class GlCanonDraw:
         glEndList()
 
     def load_preview(self, f, canon, *args):
+        self._invalidate_pathview()
         self.set_canon(canon)
         result, seq = gcode.parse(f, canon, *args)
 
