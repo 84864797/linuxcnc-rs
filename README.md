@@ -16,7 +16,9 @@
 docker buildx build --platform linux/amd64 --output type=local,dest=./dist .
 ```
 
-Debian 12 独立包使用 `src/pathview/package.sh` 和 `/opt/linuxcnc-pathview`。普通上游打包流程仍会构建原包名。当前仅供仿真测试，未验证实时硬件、完整安装和各界面性能。请勿同时运行两套控制器。
+Debian 12 独立包名为 `linuxcnc-rs`。构建脚本 [package.sh](packaging/linuxcnc-rs/package.sh) 将程序安装到 `/opt/linuxcnc-rs`。安装后运行 `linuxcnc-rs`，或从桌面菜单打开 **LinuxCNC-RS**。普通上游打包流程仍会构建原包名。
+
+独立包更名后，安装新版不会自动卸载旧版独立包。当前仅供仿真测试，尚未验证实时硬件、完整安装和各界面性能。请勿同时运行两套控制器。
 
 ## 存储变化
 
@@ -28,22 +30,22 @@ Rust 批量写入圆弧离散点，补齐连续直线的共享端点，并直接
 
 预览扩展提供批量直线回调，按当前偏移和旋转状态将最多 1024 个连续 G0 或 G1 点送到 Rust。设置 `LINUXCNC_PATHVIEW_BATCH=0` 可恢复逐段回调。AXIS、Gremlin、Qt 复用 Rust 计算路程和预估时间。这里不修改实际进给控制。
 
-GMOCCAPY 使用的 Gremlin 可在仿真中试用 `LINUXCNC_PATHVIEW_LOAD=1 linuxcnc-pathview`。它用独立进程解析文件，主界面只发布最近一次请求的结果。依赖默认 Rust 存储，默认关闭。AXIS 和 Qt 仍在原线程解析。此选项与下方 ASYNC 分块编码开关独立。
+GMOCCAPY 使用的 Gremlin 可在仿真中试用 `LINUXCNC_PATHVIEW_LOAD=1 linuxcnc-rs`。它用独立进程解析文件，主界面只发布最近一次请求的结果。依赖默认 Rust 存储，默认关闭。AXIS 和 Qt 仍在原线程解析。此选项与下方 ASYNC 分块编码开关独立。
 
 在相同仿真配置下分别启动，打开同一 NC 文件。每轮退出后再启动下一轮。
 
-    LINUXCNC_PATHVIEW_PROFILE=1 LINUXCNC_PATHVIEW_STORE=0 linuxcnc-pathview
-    LINUXCNC_PATHVIEW_PROFILE=1 linuxcnc-pathview
-    LINUXCNC_PATHVIEW_PROFILE=1 LINUXCNC_PATHVIEW_DRAW=0 linuxcnc-pathview
-    LINUXCNC_PATHVIEW_PROFILE=1 LINUXCNC_PATHVIEW_ASYNC=1 linuxcnc-pathview
+    LINUXCNC_PATHVIEW_PROFILE=1 LINUXCNC_PATHVIEW_STORE=0 linuxcnc-rs
+    LINUXCNC_PATHVIEW_PROFILE=1 linuxcnc-rs
+    LINUXCNC_PATHVIEW_PROFILE=1 LINUXCNC_PATHVIEW_DRAW=0 linuxcnc-rs
+    LINUXCNC_PATHVIEW_PROFILE=1 LINUXCNC_PATHVIEW_ASYNC=1 linuxcnc-rs
 
 终端输出 parse_ms（解释和回调）、bounds_ms（等待分块完成及计算范围）、display_lists_ms（构建显示列表的 CPU 耗时）。这些时间不包含完整界面启动和 GPU 执行时间。DRAW=0 只关闭 Rust 直接绘制。ASYNC=1 仅将满块编码放到后台，每类刀段最多一个待完成任务，默认关闭。解释器、界面回调和 OpenGL 仍在调用线程运行。
 
 ## 存储开关
 
-    linuxcnc-pathview --pathview-check
-    LINUXCNC_PATHVIEW_STORE=0 linuxcnc-pathview
-    linuxcnc-pathview
+    linuxcnc-rs --pathview-check
+    LINUXCNC_PATHVIEW_STORE=0 linuxcnc-rs
+    linuxcnc-rs
 
 第二条使用原版 Python 列表，第三条默认启用 Rust。每次关闭当前进程再启动下一项。检查输出 Segments 表示新后端，list 表示旧后端。存储开关与图形缓存开关相互独立。
 

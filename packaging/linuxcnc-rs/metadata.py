@@ -2,7 +2,7 @@ import sys,os,re,subprocess
 from pathlib import Path
 from email.parser import Parser
 
-NAME="linuxcnc-pathview"
+NAME="linuxcnc-rs"
 ROOT="/opt/"+NAME
 ENTRIES={"/usr/bin/"+NAME,"/usr/share/applications/"+NAME+".desktop"}
 
@@ -56,13 +56,13 @@ if __name__=="__main__":
     paths=audit(stage)
     relations=deps(Path("debian/control").read_text(),shared(stage))
     (stage/"DEBIAN/control").write_text(f"""Package: {NAME}
-Version: 2.9.10+pathview2
+Version: 2.9.10+rs1
 Architecture: {sys.argv[2]}
-Maintainer: PathView Development <pathview@localhost>
+Maintainer: LinuxCNC-RS Development <linuxcnc-rs@localhost>
 Section: misc
 Priority: optional
 Depends: {relations}
-Description: LinuxCNC PathView experimental parallel build
+Description: LinuxCNC-RS experimental parallel build
  Private LinuxCNC 2.9.10 tree with a Rust GL cache for simulation testing.
 """)
     print(len(paths),"private package files checked")

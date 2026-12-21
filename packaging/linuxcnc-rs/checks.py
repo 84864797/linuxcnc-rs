@@ -37,14 +37,26 @@ class Tests(unittest.TestCase):
         self.assertTrue(c.skip)
 
 import uuid,shutil
-from metadata import audit,deps,ENTRIES
+from metadata import audit,deps,ENTRIES,NAME,ROOT
 
 class PackageTests(unittest.TestCase):
+    def test_package_identity(self):
+        folder=Path(__file__).resolve().parent
+        self.assertEqual(NAME,"linuxcnc-rs")
+        self.assertEqual(ROOT,"/opt/linuxcnc-rs")
+        desktop=(folder/(NAME+".desktop")).read_text(encoding="utf8").splitlines()
+        self.assertIn("Name=LinuxCNC-RS",desktop)
+        self.assertIn("Exec=/usr/bin/"+NAME,desktop)
+        for script in ("launcher","package.sh"):
+            self.assertIn("p="+ROOT,(folder/script).read_text(encoding="utf8").splitlines())
+        docker=(folder.parents[1]/"Dockerfile").read_text(encoding="utf8")
+        self.assertIn("bash packaging/"+NAME+"/package.sh",docker)
+        self.assertIn("/tmp/"+NAME+"_*.deb",docker)
     def test_namespace(self):
         tree=Path.cwd()/('pvtest-'+uuid.uuid4().hex)
         tree.mkdir()
         self.addCleanup(shutil.rmtree,tree)
-        for f in list(ENTRIES)+["/opt/linuxcnc-pathview/bin/linuxcnc"]:
+        for f in list(ENTRIES)+["/opt/linuxcnc-rs/bin/linuxcnc"]:
             path=tree/f[1:]
             path.parent.mkdir(parents=True,exist_ok=True)
             path.touch()

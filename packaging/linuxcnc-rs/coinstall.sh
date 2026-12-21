@@ -16,13 +16,13 @@ import subprocess,pathlib
 def inventory(pkg):
     return {p for p in subprocess.check_output(["dpkg-query","-L",pkg],text=True).splitlines()
             if pathlib.Path(p).is_symlink() or not pathlib.Path(p).is_dir()}
-shared=inventory("linuxcnc-uspace") & inventory("linuxcnc-pathview")
+shared=inventory("linuxcnc-uspace") & inventory("linuxcnc-rs")
 if shared: raise SystemExit(str(shared))
 PY
-linuxcnc-pathview --pathview-check
-dpkg --purge linuxcnc-pathview
-test ! -e /usr/bin/linuxcnc-pathview
-test ! -e /usr/share/applications/linuxcnc-pathview.desktop
+linuxcnc-rs --pathview-check
+dpkg --purge linuxcnc-rs
+test ! -e /usr/bin/linuxcnc-rs
+test ! -e /usr/share/applications/linuxcnc-rs.desktop
 test "$version" = "$(dpkg-query -W "$stock")"
 sha256sum -c /tmp/stock.sha
 dpkg -V "$stock" | sort >/tmp/post

@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-p=/opt/linuxcnc-pathview
+p=/opt/linuxcnc-rs
 unset EMC2_HOME LINUXCNC_HOME LINUXCNC_RTLIB_DIR RTLIB_DIR HAL_RTLIB_DIR
 export PATH="$p/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 export LD_LIBRARY_PATH="$p/lib"
@@ -8,10 +8,11 @@ export PYTHONPATH="$p/lib/python"
 export TCLLIBPATH="$p/lib/tcltk/linuxcnc"
 export XDG_DATA_DIRS="$p/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 if [ "${1:-}" = --pathview-check ]; then
-    exec /usr/bin/python3 - <<'PY'
+    exec /usr/bin/python3 - "$p" <<'PY'
+import sys
 from pathlib import Path
 import linuxcnc, rs274.glcanon, rs274.pv_cache
-base=Path('/opt/linuxcnc-pathview')
+base=Path(sys.argv[1])
 for m in (linuxcnc,rs274.glcanon,rs274.pv_cache):
     path=Path(m.__file__).resolve()
     print(m.__name__,path)
@@ -26,7 +27,7 @@ for row in Path('/proc/self/maps').read_text().splitlines():
 PY
 fi
 if pgrep -x 'rtapi_app|milltask|linuxcncsvr' >/dev/null 2>&1; then
-    echo "Close the active LinuxCNC session before starting PathView." >&2
+    echo "Close the active LinuxCNC session before starting LinuxCNC-RS." >&2
     exit 1
 fi
 exec "$p/bin/linuxcnc" "$@"

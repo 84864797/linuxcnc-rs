@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=LinuxCNC PathView
+Name=LinuxCNC-RS
 Comment=LinuxCNC 2.9.10 with experimental preview cache
-Exec=/usr/bin/linuxcnc-pathview
+Exec=/usr/bin/linuxcnc-rs
 Icon=applications-engineering
 Terminal=false
 Categories=Science;Engineering;
