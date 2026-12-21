@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.so
+*.deb
+target/
+dist/
+linuxcnc-2.9.10-pathview/

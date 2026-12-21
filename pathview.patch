@@ -1,0 +1,1177 @@
+diff --git a/debian/control.top.in b/debian/control.top.in
+index e018bcd..fd23721 100644
+--- a/debian/control.top.in
++++ b/debian/control.top.in
+@@ -7,6 +7,7 @@ Uploaders:
+     Sebastian Kuzminsky <seb@highlab.com>,
+     Andy Pugh <andy@bodgesoc.org>
+ Build-Depends:
++    rustc (>= 1.63),
+     @DEBHELPER@,
+     @PYTHON_PACKAGING_DEPENDS@,
+     @KERNEL_DEPENDS_BUILD@,
+diff --git a/lib/python/rs274/glcanon.py b/lib/python/rs274/glcanon.py
+index bff5024..9f29736 100644
+--- a/lib/python/rs274/glcanon.py
++++ b/lib/python/rs274/glcanon.py
+@@ -20,6 +20,7 @@ from OpenGL.GL import *
+ from OpenGL.GLU import *
+ import math
+ import hershey
++from rs274 import pv_store
+ import linuxcnc
+ import array
+ import gcode
+@@ -80,12 +81,13 @@ limiticon = array.array('B',
+ class GLCanon(Translated, ArcsToSegmentsMixin):
+     lineno = -1
+     def __init__(self, colors, geometry, is_foam=0):
++        self.traverse, self.feed, self.arcfeed = pv_store.create()
+         # traverse list of tuples - [(line number, (start position), (end position), (tlo x, tlo y, tlo z))]
+-        self.traverse = []; self.traverse_append = self.traverse.append
++        self.traverse_append = self.traverse.append
+         # feed list of tuples - [(line number, (start position), (end position), feedrate, (tlo x, tlo y, tlo z))]
+-        self.feed = []; self.feed_append = self.feed.append
++        self.feed_append = self.feed.append
+         # arcfeed list of tuples - [(line number, (start position), (end position), feedrate, (tlo x, tlo y, tlo z))]
+-        self.arcfeed = []; self.arcfeed_append = self.arcfeed.append
++        self.arcfeed_append = self.arcfeed.append
+         # dwell list - [line number, color, pos x, pos y, pos z, plane]
+         self.dwells = []; self.dwells_append = self.dwells.append
+         self.tool_list = []
+@@ -179,6 +181,11 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
+         self.lineno = self.state.sequence_number
+ 
+     def draw_lines(self, lines, for_selection, j=0, geometry=None):
++        if isinstance(lines, pv_store.Segments):
++            # pydraw_lines requires a real PyList. Each row has both endpoints.
++            for batch in lines.batches():
++                linuxcnc.draw_lines(geometry or self.geometry, batch, for_selection)
++            return
+         return linuxcnc.draw_lines(geometry or self.geometry, lines, for_selection)
+ 
+     def colored_lines(self, color, lines, for_selection, j=0):
+@@ -204,6 +211,9 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
+         return linuxcnc.draw_dwells(self.geometry, dwells, alpha, for_selection, self.is_lathe())
+ 
+     def calc_extents(self):
++        for group in (self.traverse, self.feed, self.arcfeed):
++            if isinstance(group, pv_store.Segments):
++                group.seal()
+         # in the event of a "blank" gcode file (M2 only for example) this sets each of the extents to [0,0,0]
+         # to prevent passing the very large [9e99,9e99,9e99] values and populating the gcode properties with
+         # unusably large values. Some screens use the extents information to set the view distance so 0 values are preferred.
+@@ -234,6 +244,9 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
+     # by the current rotation_xy amount and populates self.preview_zero_rxy. Because this is
+     # only used to calculate the extents and not to draw to the screen, this can all be contained in the same list.
+     def unrotate_preview(self):
++        if isinstance(self.feed, pv_store.Segments):
++            self.preview_zero_rxy = pv_store.Unrotated(self)
++            return
+         angle = math.radians(-self.rotation_xy)
+         cos = math.cos(angle)
+         sin = math.sin(angle)
+@@ -350,18 +363,15 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
+         glColor3f(*c)
+         glBegin(GL_LINES)
+         coords = []
+-        for line in self.traverse:
+-            if line[0] != lineno: continue
++        for line in pv_store.matches(self.traverse, lineno):
+             linuxcnc.line9(geometry, line[1], line[2])
+             coords.append(line[1][:3])
+             coords.append(line[2][:3])
+-        for line in self.arcfeed:
+-            if line[0] != lineno: continue
++        for line in pv_store.matches(self.arcfeed, lineno):
+             linuxcnc.line9(geometry, line[1], line[2])
+             coords.append(line[1][:3])
+             coords.append(line[2][:3])
+-        for line in self.feed:
+-            if line[0] != lineno: continue
++        for line in pv_store.matches(self.feed, lineno):
+             linuxcnc.line9(geometry, line[1], line[2])
+             coords.append(line[1][:3])
+             coords.append(line[2][:3])
+@@ -612,7 +622,14 @@ class GlCanonDraw:
+             gen(base)
+         return self._dlists[name][0]
+ 
++    def _invalidate_pathview(self):
++        cache = getattr(self, '_pathview', None)
++        if cache is not None:
++            cache.key = None
++
+     def stale_dlist(self, name):
++        if name in ('program_rapids','program_norapids'):
++            self._invalidate_pathview()
+         if name not in self._dlists: return
+         base, count = self._dlists.pop(name)
+         glDeleteLists(base, count)
+@@ -1201,9 +1218,24 @@ class GlCanonDraw:
+                 glEnable(GL_BLEND)
+                 glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+ 
+-            if self.get_show_rapids():
+-                glCallList(self.dlist('program_rapids', gen=self.make_main_list))
+-            glCallList(self.dlist('program_norapids', gen=self.make_main_list))
++            if os.environ.get("LINUXCNC_PATHVIEW", "1") != "0":
++                names = ['program_norapids']
++                if self.get_show_rapids():
++                    names.insert(0, 'program_rapids')
++                if any(n not in self._dlists for n in names):
++                    self._invalidate_pathview()
++                ids = tuple(self.dlist(n, gen=self.make_main_list) for n in names)
++                try:
++                    from rs274 import pv_cache
++                except ImportError:
++                    pv_cache = None
++                if pv_cache is None or not pv_cache.program(self, ids):
++                    for ident in ids:
++                        glCallList(ident)
++            else:
++                if self.get_show_rapids():
++                    glCallList(self.dlist('program_rapids', gen=self.make_main_list))
++                glCallList(self.dlist('program_norapids', gen=self.make_main_list))
+             glCallList(self.dlist('highlight'))
+ 
+             if self.get_program_alpha():
+@@ -1931,6 +1963,7 @@ class GlCanonDraw:
+         glEndList()
+ 
+     def load_preview(self, f, canon, *args):
++        self._invalidate_pathview()
+         self.set_canon(canon)
+         result, seq = gcode.parse(f, canon, *args)
+ 
+diff --git a/lib/python/rs274/pv_cache.py b/lib/python/rs274/pv_cache.py
+new file mode 100644
+index 0000000..65ab3f0
+--- /dev/null
++++ b/lib/python/rs274/pv_cache.py
+@@ -0,0 +1,104 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++import ctypes as C
++import sys
++from pathlib import Path
++
++def log(*a):
++    print("[PathView2910]",*a,file=sys.stderr,flush=True)
++
++def native():
++    lib=C.CDLL(str(Path(__file__).resolve().parent/"libpathview_cache.so"))
++    lib.pv_create.restype=C.c_void_p
++    lib.pv_create.argtypes=[]
++    lib.pv_copy.argtypes=[C.c_void_p,C.c_int,C.c_int,C.c_int]
++    lib.pv_copy.restype=C.c_int
++    lib.pv_free.argtypes=[C.c_void_p]
++    lib.pv_free.restype=None
++    return lib
++
++class Cache:
++    def __init__(self,g,lib):
++        self.g,self.lib=g,lib
++        self.ptr=self.key=None
++        self.skip=False
++        self.hits=self.misses=0
++
++    def close(self):
++        if self.ptr:
++            self.lib.pv_free(self.ptr)
++            self.ptr=None
++        self.key=None
++
++    def stop(self,reason):
++        self.skip=True
++        log("original drawing:",reason)
++        self.close()
++
++    def signature(self,v,ids):
++        g=self.g
++        if v.canon is None or getattr(v.canon,'is_foam',False) or v.get_grid_size() or v.get_program_alpha():
++            return None
++        x,y,w,h=map(int,g.glGetIntegerv(g.GL_VIEWPORT))
++        if x or y or w<=0 or h<=0 or g.glIsEnabled(g.GL_SCISSOR_TEST): return None
++        if not self.ptr:
++            if int(g.glGetString(g.GL_VERSION).split(b".")[0])<3:
++                raise RuntimeError("OpenGL 3 or higher required")
++            self.ptr=self.lib.pv_create()
++            if not self.ptr: raise RuntimeError("GLX unavailable")
++        from array import array
++        def raw(k):
++            val=g.glGetDoublev(k)
++            return val.tobytes() if hasattr(val,'tobytes') else array('d',[val]).tobytes()
++        state=tuple(raw(k) for k in (
++            g.GL_PROJECTION_MATRIX,g.GL_MODELVIEW_MATRIX,g.GL_COLOR_CLEAR_VALUE,
++            g.GL_DEPTH_RANGE,g.GL_DEPTH_CLEAR_VALUE))
++        return (w,h,ids,state,g.glIsEnabled(g.GL_DEPTH_TEST),int(g.glGetIntegerv(g.GL_DEPTH_FUNC)))
++
++    def draw(self,v,ids):
++        g=self.g
++        key=None
++        if not self.skip:
++            try:
++                key=self.signature(v,ids)
++                if key is not None and key==self.key:
++                    if self.lib.pv_copy(self.ptr,key[0],key[1],1):
++                        self.hits+=1
++                        if self.hits in (1,10,100) or self.hits%1000==0:
++                            log("hits",self.hits,"captures",self.misses)
++                        return
++                    self.stop("restore unavailable")
++            except Exception as err:
++                self.stop(err)
++        self.key=None
++        for i in ids: g.glCallList(i)
++        if not self.skip and key is not None:
++            try:
++                if self.lib.pv_copy(self.ptr,key[0],key[1],0):
++                    self.key=key
++                    self.misses+=1
++                    if self.misses==1: log("captured",key[:2])
++                else: self.stop("unsupported framebuffer or GL error")
++            except Exception as err: self.stop(err)
++
++
++def program(view, ids):
++    if not hasattr(view, "_pathview"):
++        try:
++            from OpenGL import GL
++            import weakref
++            view._pathview = Cache(GL, native())
++            finalizer = weakref.finalize(view, view._pathview.close)
++            finalizer.atexit = False
++            log("enabled for", type(view).__name__)
++        except Exception as exc:
++            log("original drawing:", exc)
++            view._pathview = None
++    cache = view._pathview
++    if cache is None:
++        return False
++    cache.g.glPushAttrib(cache.g.GL_CURRENT_BIT | cache.g.GL_LINE_BIT)
++    try:
++        cache.draw(view, ids)
++    finally:
++        cache.g.glPopAttrib()
++    return True
+diff --git a/lib/python/rs274/pv_store.py b/lib/python/rs274/pv_store.py
+new file mode 100644
+index 0000000..b8244cf
+--- /dev/null
++++ b/lib/python/rs274/pv_store.py
+@@ -0,0 +1,195 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Bounded bridge between GLCanon tuples and immutable Rust-owned blocks."""
++from bisect import bisect_right
++import ctypes as C
++import math
++import operator
++import os
++import struct
++import sys
++import weakref
++from collections.abc import Sequence
++from functools import lru_cache
++from pathlib import Path
++
++LIMIT = 4096
++FULL = struct.Struct("=q22d")
++XYZ = struct.Struct("=q10d")
++PAD = (0.0,)*6
++
++
++@lru_cache(maxsize=1)
++def backend():
++    try:
++        lib = C.CDLL(str(Path(__file__).with_name("libpathview_cache.so")))
++        ptr, size = C.c_void_p, C.c_size_t
++        for name, args, result in [
++            ("pv_block_new", [ptr, size], ptr),
++            ("pv_block_stride", [ptr], size),
++            ("pv_block_data", [ptr], ptr),
++            ("pv_block_find", [ptr,C.c_int64,ptr,size],size),
++            ("pv_block_free", [ptr], None),
++        ]:
++            func = getattr(lib, name)
++            func.argtypes, func.restype = args, result
++        return lib
++    except (OSError, AttributeError) as err:
++        print("[PathView] stock lists:",err,file=sys.stderr)
++        return None
++
++
++class Block:
++    def __init__(self, lib, raw, count):
++        self.lib = lib
++        self.ptr = lib.pv_block_new(raw, count)
++        if not self.ptr:
++            raise MemoryError("PathView block allocation failed")
++        weakref.finalize(self, lib.pv_block_free, self.ptr)
++        stride = lib.pv_block_stride(self.ptr)
++        self.fmt = {XYZ.size: XYZ, FULL.size: FULL}[stride]
++        self._buf = (C.c_ubyte*(count*stride)).from_address(lib.pv_block_data(self.ptr))
++        self.count = count
++
++    def matched(self, line):
++        indexes = (C.c_uint32 * self.count)()
++        n = self.lib.pv_block_find(self.ptr, line, indexes, self.count)
++        return indexes[:n]
++
++
++def unpack(t, rapid):
++    if len(t) == 11:
++        a, b = t[1:4]+PAD, t[4:7]+PAD
++    else:
++        a, b = t[1:10], t[10:19]
++    if rapid:
++        return (t[0], a, b, t[-3:])
++    return (t[0], a, b, t[-4], t[-3:])
++
++
++class Segments(Sequence):
++    """Append-only sequence. One bounded, aligned staging block per type."""
++    def __init__(self, lib, rapid=False):
++        self.lib, self.rapid = lib, rapid
++        self.blocks = []
++        self.raw = None
++        self.pending = 0
++        self.total = 0
++        self.starts = []
++
++    def __len__(self):
++        return self.total
++
++    def append(self, row):
++        if self.rapid:
++            line, start, end, offset = row
++            rate = 0.
++        else:
++            line, start, end, rate, offset = row
++        if len(start)!=9 or len(end)!=9 or len(offset)!=3:
++            raise ValueError("Expected 9-axis endpoints and XYZ offset")
++        if self.raw is None:
++            self.raw = (C.c_uint64 * (23*LIMIT))()
++        FULL.pack_into(self.raw,self.pending*FULL.size,line,*start,*end,rate,*offset)
++        self.pending += 1
++        self.total += 1
++        if self.pending == LIMIT:
++            self._flush()
++
++    def _flush(self):
++        if self.pending:
++            block = Block(self.lib,self.raw,self.pending)
++            self.starts.append(self.total-self.pending)
++            self.blocks.append(block)
++            self.pending = 0
++            self.raw = None
++
++    def seal(self):
++        # Only seal once preview parsing has finished. Record offsets so
++        # further appends after a partial block keep indexing correct.
++        self._flush()
++
++    def __getitem__(self, i):
++        if isinstance(i,slice):
++            return [self[j] for j in range(*i.indices(len(self)))]
++        i = operator.index(i)
++        if i < 0:
++            i += self.total
++        if not 0 <= i < self.total:
++            raise IndexError(i)
++        boundary = self.total-self.pending
++        if i >= boundary:
++            t = FULL.unpack_from(self.raw,(i-boundary)*FULL.size)
++        else:
++            k = bisect_right(self.starts,i)-1
++            b = self.blocks[k]
++            t = b.fmt.unpack_from(b._buf,(i-self.starts[k])*b.fmt.size)
++        return unpack(t,self.rapid)
++
++    def batches(self):
++        for b in self.blocks:
++            yield [unpack(t,self.rapid) for t in b.fmt.iter_unpack(b._buf)]
++        if self.pending:
++            yield [unpack(FULL.unpack_from(self.raw,i*FULL.size),self.rapid)
++                   for i in range(self.pending)]
++
++    def __iter__(self):
++        for batch in self.batches():
++            yield from batch
++
++    def matching(self,line):
++        if line is None:
++            return
++        line=operator.index(line)
++        if not -(1<<63) <= line < (1<<63):
++            return
++        for k,b in enumerate(self.blocks):
++            for i in b.matched(line):
++                yield self[self.starts[k]+i]
++        for i in range(self.total-self.pending,self.total):
++            row=self[i]
++            if row[0]==line:
++                yield row
++
++
++def create():
++    if os.environ.get("LINUXCNC_PATHVIEW_STORE","1")!="0":
++        lib=backend()
++        if lib is not None:
++            return Segments(lib,True),Segments(lib),Segments(lib)
++    return [],[],[]
++
++
++def matches(lines,line):
++    if isinstance(lines,Segments):
++        return lines.matching(line)
++    return (row for row in lines if row[0]==line)
++
++
++class Unrotated(Sequence):
++    """Reuse upstream gcode.calc_extents, including its final endpoint rule."""
++    def __init__(self,canon):
++        self.groups = (canon.feed,canon.arcfeed,canon.traverse)
++        self.sizes = tuple(map(len,self.groups))
++        a=math.radians(-canon.rotation_xy)
++        self.c,self.s=math.cos(a),math.sin(a)
++        self.x,self.y=canon.g5x_offset_x,canon.g5x_offset_y
++
++    def __len__(self):
++        return sum(self.sizes)
++
++    def point(self,p):
++        x,y=p[0]-self.x,p[1]-self.y
++        return (x*self.c-y*self.s+self.x,x*self.s+y*self.c+self.y)+p[2:]
++
++    def __getitem__(self,i):
++        if isinstance(i,slice):
++            return [self[j] for j in range(*i.indices(len(self)))]
++        i=operator.index(i)
++        if i<0: i+=len(self)
++        if i<0: raise IndexError(i)
++        for group,n in zip(self.groups,self.sizes):
++            if i<n:
++                r=group[i]
++                return (r[0],self.point(r[1]),self.point(r[2]))+r[3:]
++            i-=n
++        raise IndexError(i)
+diff --git a/src/Makefile b/src/Makefile
+index 007475d..4e96c91 100644
+--- a/src/Makefile
++++ b/src/Makefile
+@@ -524,7 +524,12 @@ TARGETS += ../bin/halshow
+ 	$(Q)chmod +x $@
+ 
+ # And make userspace depend on $(TARGETS)
+-userspace: $(TARGETS)
++# PathView is built into the regular user-space install. No Cargo downloads.
++PV_CACHE := ../lib/python/rs274/libpathview_cache.so
++$(PV_CACHE): pathview/src/lib.rs pathview/src/store.rs
++	rustc --edition=2021 --crate-type cdylib --crate-name pathview_cache -C opt-level=3 -o $@ $<
++
++userspace: $(TARGETS) $(PV_CACHE)
+ 
+ pythonclean:
+ 	rm -f $(PYTARGETS)
+@@ -770,7 +775,7 @@ install-kernel-indep: install-dirs
+ 	$(FILE) ../src/hal/drivers/mesa-hostmot2/modbus/*.tmpl  $(DESTDIR)$(prefix)/share/linuxcnc/
+ 
+ install-kernel-indep: install-python
+-install-python: install-dirs
++install-python: install-dirs $(PV_CACHE)
+ 	$(DIR) $(DESTDIR)$(SITEPY) $(DESTDIR)$(SITEPY)/rs274
+ 	$(DIR) $(DESTDIR)$(SITEPY)/touchy
+ 	$(DIR) $(DESTDIR)$(SITEPY)/gscreen
+@@ -795,6 +800,7 @@ install-python: install-dirs
+ 	$(DIR) $(DESTDIR)$(SITEPY)/plasmac
+ 	$(FILE) ../lib/python/*.py ../lib/python/*.so $(DESTDIR)$(SITEPY)
+ 	$(FILE) ../lib/python/rs274/*.py $(DESTDIR)$(SITEPY)/rs274
++	$(FILE) $(PV_CACHE) $(DESTDIR)$(SITEPY)/rs274
+ 	$(FILE) ../lib/python/touchy/*.py $(DESTDIR)$(SITEPY)/touchy
+ 	$(FILE) ../lib/python/gscreen/*.py $(DESTDIR)$(SITEPY)/gscreen
+ 	$(FILE) ../lib/python/qtvcp/*.{py,ui,txt} $(DESTDIR)$(SITEPY)/qtvcp
+diff --git a/src/pathview/Cargo.toml b/src/pathview/Cargo.toml
+new file mode 100644
+index 0000000..7eef6a6
+--- /dev/null
++++ b/src/pathview/Cargo.toml
+@@ -0,0 +1,6 @@
++[package]
++name="pathview_cache"
++version="0.2.0"
++edition="2021"
++[lib]
++crate-type=["cdylib"]
+diff --git a/src/pathview/README.md b/src/pathview/README.md
+new file mode 100644
+index 0000000..9c94952
+--- /dev/null
++++ b/src/pathview/README.md
+@@ -0,0 +1,28 @@
++# LinuxCNC PathView 2.9.10
++
++Use bash src/pathview/package.sh on a clean Debian 12 build host with all
++build dependencies. The downstream package is linuxcnc-pathview. Normal
++upstream dpkg-buildpackage targets are NOT the parallel package recipe.
++Only the tree under /opt/linuxcnc-pathview and two dedicated public entry
++points are included. No system library registration, stock config edits,
++package conflicts or privileged helpers are added. For simulation testing
++only. The launcher uses private Python, Tcl and library paths in its process.
++
++Run linuxcnc-pathview --pathview-check to verify module resolution, then
++test with copies of the official sim configs. Never run two controllers
++concurrently. Never assume third-party HAL modules or absolute paths work
++unchanged. The shared GL cache uses GLX with a double buffered, single
++sample default framebuffer and 24-bit depth. Compare the same preview with
++LINUXCNC_PATHVIEW=0. No initial file loading acceleration is claimed.
++
++PathView 2 stores feed, traverse and arcfeed in immutable Rust blocks of up
++to 4096 rows. Use LINUXCNC_PATHVIEW_STORE=0 to select upstream Python lists.
++This is independent of LINUXCNC_PATHVIEW=0, which controls the framebuffer.
++Each XYZ row uses 88 payload bytes, a block with other axes uses 184 per
++row. These are native-endian f64 records, not a persistent file format.
++pv_store.Segments is an append-only Sequence, not a mutable list.
++Only actual Python lists are passed to the upstream C++ draw_lines call.
++Rotated extents use the original gcode extension over a lazy sequence.
++Check downstream consumers for list identity, mutation or concatenation.
++The build runs Rust and native ABI tests and a separate-process 100k-row
++benchmark. Compare append, extents, lookup and peak RSS separately.
+diff --git a/src/pathview/checks.py b/src/pathview/checks.py
+new file mode 100644
+index 0000000..adb6ec5
+--- /dev/null
++++ b/src/pathview/checks.py
+@@ -0,0 +1,61 @@
++import sys,unittest
++from types import SimpleNamespace
++from pathlib import Path
++sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'lib/python/rs274'))
++from pv_cache import Cache
++
++class Lib:
++    def __init__(self): self.ops=[]
++    def pv_copy(self,p,w,h,op):
++        self.ops.append(op)
++        return 1
++
++class Tests(unittest.TestCase):
++    def test_motion(self):
++        draws=[]
++        lib=Lib()
++        cache=Cache(SimpleNamespace(glCallList=draws.append),lib)
++        cache.signature=lambda v,i:(800,600,i,v)
++        for _ in range(60): cache.draw(0,(9,10))
++        self.assertEqual(draws,[9,10])
++        self.assertEqual(cache.hits,59)
++        cache.draw(1,(9,10))
++        cache.draw(1,(10,))
++        cache.key=None
++        cache.draw(1,(10,))
++        self.assertEqual(draws,[9,10,9,10,10,10])
++    def test_failure(self):
++        lib=Lib()
++        draws=[]
++        c=Cache(SimpleNamespace(glCallList=draws.append),lib)
++        c.signature=lambda v,i:(800,600)
++        c.draw(0,(3,))
++        lib.pv_copy=lambda *a:0
++        c.draw(0,(3,))
++        c.draw(0,(3,))
++        self.assertEqual(draws,[3,3,3])
++        self.assertTrue(c.skip)
++
++import uuid,shutil
++from metadata import audit,deps,ENTRIES
++
++class PackageTests(unittest.TestCase):
++    def test_namespace(self):
++        tree=Path.cwd()/('pvtest-'+uuid.uuid4().hex)
++        tree.mkdir()
++        self.addCleanup(shutil.rmtree,tree)
++        for f in list(ENTRIES)+["/opt/linuxcnc-pathview/bin/linuxcnc"]:
++            path=tree/f[1:]
++            path.parent.mkdir(parents=True,exist_ok=True)
++            path.touch()
++        self.assertEqual(len(audit(tree)),3)
++        (tree/"usr/bin/linuxcnc").touch()
++        with self.assertRaises(ValueError): audit(tree)
++    def test_relations(self):
++        fields="Package: linuxcnc-uspace\nDepends:\n    $"+"{shlibs:Depends},\n    python3-opengl,\n    udev\nConflicts: linuxcnc"
++        x=deps(fields,"libc6")
++        self.assertIn("python3-opengl",x)
++        self.assertNotIn("linuxcnc",x)
++        with self.assertRaises(ValueError): deps(fields,"linuxcnc-uspace")
++
++if __name__=="__main__": unittest.main()
+diff --git a/src/pathview/coinstall.sh b/src/pathview/coinstall.sh
+new file mode 100644
+index 0000000..cd10688
+--- /dev/null
++++ b/src/pathview/coinstall.sh
+@@ -0,0 +1,30 @@
++#!/bin/bash
++# Run only in the disposable Docker verification stage.
++set -euo pipefail
++pkg=$1
++stock=linuxcnc-uspace
++version=$(dpkg-query -W "$stock")
++echo "Baseline: $version"
++test -x /usr/bin/linuxcnc
++sha256sum /usr/bin/linuxcnc > /tmp/stock.sha
++dpkg -V "$stock" | sort >/tmp/pre
++apt-get -y --no-remove --no-install-recommends install "$pkg"
++test "$version" = "$(dpkg-query -W "$stock")"
++sha256sum -c /tmp/stock.sha
++python3 - <<'PY'
++import subprocess,pathlib
++def inventory(pkg):
++    return {p for p in subprocess.check_output(["dpkg-query","-L",pkg],text=True).splitlines()
++            if pathlib.Path(p).is_symlink() or not pathlib.Path(p).is_dir()}
++shared=inventory("linuxcnc-uspace") & inventory("linuxcnc-pathview")
++if shared: raise SystemExit(str(shared))
++PY
++linuxcnc-pathview --pathview-check
++dpkg --purge linuxcnc-pathview
++test ! -e /usr/bin/linuxcnc-pathview
++test ! -e /usr/share/applications/linuxcnc-pathview.desktop
++test "$version" = "$(dpkg-query -W "$stock")"
++sha256sum -c /tmp/stock.sha
++dpkg -V "$stock" | sort >/tmp/post
++diff -u /tmp/pre /tmp/post
++echo "Installation and removal checks passed for $version" >/tmp/coinstall.txt
+diff --git a/src/pathview/launcher b/src/pathview/launcher
+new file mode 100644
+index 0000000..d235f57
+--- /dev/null
++++ b/src/pathview/launcher
+@@ -0,0 +1,32 @@
++#!/bin/sh
++set -eu
++p=/opt/linuxcnc-pathview
++unset EMC2_HOME LINUXCNC_HOME LINUXCNC_RTLIB_DIR RTLIB_DIR HAL_RTLIB_DIR
++export PATH="$p/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
++export LD_LIBRARY_PATH="$p/lib"
++export PYTHONPATH="$p/lib/python"
++export TCLLIBPATH="$p/lib/tcltk/linuxcnc"
++export XDG_DATA_DIRS="$p/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
++if [ "${1:-}" = --pathview-check ]; then
++    exec /usr/bin/python3 - <<'PY'
++from pathlib import Path
++import linuxcnc, rs274.glcanon, rs274.pv_cache
++base=Path('/opt/linuxcnc-pathview')
++for m in (linuxcnc,rs274.glcanon,rs274.pv_cache):
++    path=Path(m.__file__).resolve()
++    print(m.__name__,path)
++    if base not in path.parents: raise SystemExit("Mixed LinuxCNC installations")
++print("Rust:",rs274.pv_cache.native()._name)
++from rs274 import pv_store
++if pv_store.backend() is None: raise SystemExit("Missing Rust geometry ABI")
++print("Storage:",type(pv_store.create()[0]).__name__)
++for row in Path('/proc/self/maps').read_text().splitlines():
++    if any(x in row for x in ('/liblinuxcnc','/libnml','/libhal.so','/libpathview_cache')) and str(base) not in row:
++        raise SystemExit("Unexpected system library: "+row)
++PY
++fi
++if pgrep -x 'rtapi_app|milltask|linuxcncsvr' >/dev/null 2>&1; then
++    echo "Close the active LinuxCNC session before starting PathView." >&2
++    exit 1
++fi
++exec "$p/bin/linuxcnc" "$@"
+diff --git a/src/pathview/linuxcnc-pathview.desktop b/src/pathview/linuxcnc-pathview.desktop
+new file mode 100644
+index 0000000..0fa3160
+--- /dev/null
++++ b/src/pathview/linuxcnc-pathview.desktop
+@@ -0,0 +1,8 @@
++[Desktop Entry]
++Type=Application
++Name=LinuxCNC PathView
++Comment=LinuxCNC 2.9.10 with experimental preview cache
++Exec=/usr/bin/linuxcnc-pathview
++Icon=applications-engineering
++Terminal=false
++Categories=Science;Engineering;
+diff --git a/src/pathview/metadata.py b/src/pathview/metadata.py
+new file mode 100644
+index 0000000..b75c2c8
+--- /dev/null
++++ b/src/pathview/metadata.py
+@@ -0,0 +1,68 @@
++import sys,os,re,subprocess
++from pathlib import Path
++from email.parser import Parser
++
++NAME="linuxcnc-pathview"
++ROOT="/opt/"+NAME
++ENTRIES={"/usr/bin/"+NAME,"/usr/share/applications/"+NAME+".desktop"}
++
++def audit(stage):
++    paths=set()
++    for f in stage.rglob("*"):
++        if not f.is_symlink() and f.is_dir(): continue
++        name="/"+f.relative_to(stage).as_posix()
++        if name not in ENTRIES and not name.startswith(ROOT+"/"):
++            raise ValueError("unexpected package path "+name)
++        if f.is_symlink():
++            target=os.path.normpath(os.path.join(os.path.dirname(name),os.readlink(f)))
++            if not target.startswith(ROOT+"/"): raise ValueError("external link "+name+" -> "+target)
++        elif f.stat().st_mode & 0o6000:
++            raise ValueError("unexpected privileged file "+name)
++        paths.add(name)
++    if not ENTRIES.issubset(paths): raise ValueError("missing entry point")
++    return paths
++
++def deps(control,shlibs):
++    entry=next(x for x in control.split("\n\n") if x.startswith("Package: linuxcnc-uspace\n"))
++    depends=" ".join(Parser().parsestr(entry)["Depends"].split())
++    values=[v.strip() for v in depends.split(",") if v.strip() and not v.strip().startswith("$")]
++    values.extend(["python3","python3-pil","python3-pil.imagetk","python3-gi","python3-gi-cairo","gir1.2-gtk-3.0","python3-numpy","procps",shlibs])
++    result=", ".join(dict.fromkeys(v for v in values if v))
++    if any(k in result for k in ("linuxcnc-uspace","$","@")): raise ValueError(result)
++    return result
++
++def shared(stage):
++    lib=stage/ROOT[1:]/"lib"
++    elf=[]
++    for f in (stage/ROOT[1:]).rglob("*"):
++        if not f.is_file() or f.is_symlink(): continue
++        with f.open("rb") as fp:
++            if fp.read(4)!=b"\x7fELF": continue
++        elf.append(str(f))
++    if not elf: raise ValueError("no binaries")
++    local=stage.parent/"shlibs.local"
++    rows=set()
++    for f in lib.glob("*.so*"):
++        if not f.is_file(): continue
++        text=subprocess.check_output(["readelf","-d",str(f)],text=True)
++        for name,version in re.findall(r"SONAME.*?\[([^/\]]+)\.so\.([\d.]+)\]",text):
++            rows.add(f"{name} {version} {NAME}")
++    local.write_text("\n".join(sorted(rows))+"\n")
++    output=subprocess.check_output(["dpkg-shlibdeps","-O","-x"+NAME,"-L"+str(local),"-l"+str(lib),*elf],text=True)
++    return next(x.split("=",1)[1] for x in output.splitlines() if x.startswith("shlibs:Depends="))
++
++if __name__=="__main__":
++    stage=Path(sys.argv[1])
++    paths=audit(stage)
++    relations=deps(Path("debian/control").read_text(),shared(stage))
++    (stage/"DEBIAN/control").write_text(f"""Package: {NAME}
++Version: 2.9.10+pathview2
++Architecture: {sys.argv[2]}
++Maintainer: PathView Development <pathview@localhost>
++Section: misc
++Priority: optional
++Depends: {relations}
++Description: LinuxCNC PathView experimental parallel build
++ Private LinuxCNC 2.9.10 tree with a Rust GL cache for simulation testing.
++""")
++    print(len(paths),"private package files checked")
+diff --git a/src/pathview/package.sh b/src/pathview/package.sh
+new file mode 100644
+index 0000000..f6242d1
+--- /dev/null
++++ b/src/pathview/package.sh
+@@ -0,0 +1,43 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")/../.."
++export PYTHON=/usr/bin/python3
++p=/opt/linuxcnc-pathview
++dest=$(mktemp -d)
++stage="$dest/pkg"
++arch=$(dpkg --print-architecture)
++./debian/configure no-docs
++dpkg-checkbuilddeps -B
++python3 src/pathview/checks.py
++python3 src/pathview/store_checks.py
++rustc --edition=2021 --test src/pathview/src/lib.rs -o "$dest/test-store"
++"$dest/test-store"
++(
++    cd src
++    ./autogen.sh
++    ./configure --prefix="$p" --sysconfdir="$p/etc" --with-realtime=uspace --disable-check-runtime-deps
++    make -j"${JOBS:-2}" build-software
++    make INSTALL=install DESTDIR="$dest/install" SITEPY="$p/lib/python" SETUID='install -m 0755' install-software
++)
++mkdir -p "$stage/opt" "$stage/DEBIAN"
++cp -a "$dest/install$p" "$stage/opt/"
++install -Dm755 src/pathview/launcher "$stage/usr/bin/linuxcnc-pathview"
++install -Dm644 src/pathview/linuxcnc-pathview.desktop "$stage/usr/share/applications/linuxcnc-pathview.desktop"
++desktop-file-validate "$stage/usr/share/applications/linuxcnc-pathview.desktop"
++private="$stage$p"
++mkdir -p "$private/share/doc/linuxcnc/examples"
++cp -a configs "$private/share/doc/linuxcnc/examples/sample-configs"
++install -m644 debian/copyright "$private/share/doc/linuxcnc/copyright"
++test -x "$private/bin/linuxcnc"
++test -x "$private/bin/rtapi_app"
++test -f "$private/lib/python/rs274/libpathview_cache.so"
++grep -q LINUXCNC_PATHVIEW "$private/lib/python/rs274/glcanon.py"
++test -n "$(find "$private/lib" -name trivkins.so -print -quit)"
++test -f "$private/lib/python/rs274/pv_store.py"
++LD_LIBRARY_PATH="$private/lib" PYTHONPATH="$private/lib/python" PV_TEST_GCODE=1 python3 src/pathview/store_checks.py --native
++LD_LIBRARY_PATH="$private/lib" PYTHONPATH="$private/lib/python" python3 src/pathview/store_bench.py 100000 > ../store-benchmark.json
++python3 src/pathview/metadata.py "$stage" "$arch"
++deb="../linuxcnc-pathview_2.9.10+pathview2_${arch}.deb"
++dpkg-deb --root-owner-group --build "$stage" "$deb"
++test "$(dpkg-deb -f "$deb" Package)" = linuxcnc-pathview
++sha256sum "$deb"
+diff --git a/src/pathview/src/lib.rs b/src/pathview/src/lib.rs
+new file mode 100644
+index 0000000..0ca78bb
+--- /dev/null
++++ b/src/pathview/src/lib.rs
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++mod store;
++// LinuxCNC PathView. A dedicated offscreen color + depth snapshot.
++// No machine state or interpreter calls. Caller owns the current GLX context.
++use std::ffi::c_void;
++#[link(name="GL")]
++extern "C" {
++    fn glXGetCurrentContext()->*mut c_void;
++    fn glGetIntegerv(k:u32,v:*mut i32);
++    fn glGetError()->u32;
++    fn glGenFramebuffers(n:i32,p:*mut u32);
++    fn glGenRenderbuffers(n:i32,p:*mut u32);
++    fn glBindFramebuffer(t:u32,b:u32);
++    fn glBindRenderbuffer(t:u32,b:u32);
++    fn glRenderbufferStorage(t:u32,fmt:u32,w:i32,h:i32);
++    fn glFramebufferRenderbuffer(t:u32,a:u32,rt:u32,r:u32);
++    fn glCheckFramebufferStatus(t:u32)->u32;
++    fn glDeleteRenderbuffers(n:i32,p:*const u32);
++    fn glDeleteFramebuffers(n:i32,p:*const u32);
++    fn glBlitFramebuffer(a:i32,b:i32,c:i32,d:i32,e:i32,f:i32,g:i32,h:i32,m:u32,filter:u32);
++}
++const FB:u32=0x8D40;
++const RB:u32=0x8D41;
++const READ:u32=0x8CA8;
++const DRAW:u32=0x8CA9;
++pub struct Frame { ctx:usize, f:u32, buffers:[u32;2], size:(i32,i32), valid:bool }
++unsafe fn get(k:u32)->i32 {let mut v=0;glGetIntegerv(k,&mut v);v}
++unsafe fn context()->usize {glXGetCurrentContext() as usize}
++impl Frame {
++    unsafe fn clear(&mut self){
++        glDeleteRenderbuffers(2,self.buffers.as_ptr());
++        glDeleteFramebuffers(1,&self.f);
++        self.buffers=[0;2]; self.f=0; self.valid=false;
++    }
++    unsafe fn allocate(&mut self,w:i32,h:i32,stencil:bool)->bool {
++        self.clear();
++        let old=get(0x8CA7);
++        glGenFramebuffers(1,&mut self.f);
++        glGenRenderbuffers(2,self.buffers.as_mut_ptr());
++        if self.f==0 || self.buffers.contains(&0){return false}
++        glBindFramebuffer(FB,self.f);
++        let (attachment,fmt)=if stencil {(0x821A,0x88F0)} else {(0x8D00,0x81A6)};
++        for (i,(a,format)) in [(0x8CE0,0x8058),(attachment,fmt)].iter().copied().enumerate(){
++            glBindRenderbuffer(RB,self.buffers[i]);
++            glRenderbufferStorage(RB,format,w,h);
++            glFramebufferRenderbuffer(FB,a,RB,self.buffers[i]);
++        }
++        let complete=glCheckFramebufferStatus(FB)==0x8CD5;
++        glBindRenderbuffer(RB,old as u32);
++        glBindFramebuffer(FB,0);
++        self.size=(w,h);
++        glGetError()==0 && complete
++    }
++}
++#[no_mangle]
++pub unsafe extern "C" fn pv_create()->*mut Frame {
++    let ctx=context();
++    if ctx==0 {return std::ptr::null_mut()}
++    Box::into_raw(Box::new(Frame{ctx,f:0,buffers:[0;2],size:(0,0),valid:false}))
++}
++#[no_mangle]
++pub unsafe extern "C" fn pv_copy(ptr:*mut Frame,w:i32,h:i32,restore:i32)->i32{
++    let s=&mut *ptr;
++    if s.ctx!=context() || w<1 || h<1 || w>8192 || h>8192 {return 0}
++    // Only default, single-sample, back-buffered GLX surfaces.
++    if get(0x8CAA)!=0 || get(0x8CA6)!=0 || get(0x80A9)!=0 ||
++       get(0x0C02)!=0x0405 || get(0x0C01)!=0x0405 || get(0x0D56)!=24 || glGetError()!=0 {return 0}
++    if restore!=0 && (!s.valid || s.size!=(w,h)){return 0}
++    if s.f==0 || s.size!=(w,h) {
++        let stencil=get(0x0D57)>0;
++        if !s.allocate(w,h,stencil){return 0}
++    }
++    let target=if restore!=0 {READ} else {DRAW};
++    glBindFramebuffer(target,s.f);
++    glBlitFramebuffer(0,0,w,h,0,0,w,h,0x4100,0x2600);
++    glBindFramebuffer(target,0);
++    s.valid=glGetError()==0;
++    s.valid as i32
++}
++#[no_mangle]
++pub unsafe extern "C" fn pv_free(ptr:*mut Frame){
++    let mut s=Box::from_raw(ptr);
++    if s.ctx==context(){s.clear()}
++}
+diff --git a/src/pathview/src/store.rs b/src/pathview/src/store.rs
+new file mode 100644
+index 0000000..8f0e695
+--- /dev/null
++++ b/src/pathview/src/store.rs
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Private immutable blocks. Preserve IEEE-754 bits, including signed zero.
++// Full native-endian wire row: i64 line, 9+9 positions, feed, 3 offsets.
++const FULL: usize = 23;
++const XYZ: usize = 11;
++const LIMIT: usize = 4096;
++pub struct Block {
++    words: Vec<u64>,
++    stride: usize,
++    low: i64,
++    high: i64,
++}
++
++fn encode(rows: &[[u64; FULL]]) -> Option<Block> {
++    if rows.is_empty() || rows.len() > LIMIT { return None; }
++    let compact = rows.iter().all(|r| r[4..10].iter().chain(&r[13..19]).all(|&v| v == 0));
++    let stride = if compact { XYZ } else { FULL };
++    let mut words = Vec::new();
++    words.try_reserve_exact(rows.len() * stride).ok()?;
++    let mut low = i64::MAX;
++    let mut high = i64::MIN;
++    for r in rows {
++        low = low.min(r[0] as i64);
++        high = high.max(r[0] as i64);
++        if compact {
++            words.extend_from_slice(&r[..4]);
++            words.extend_from_slice(&r[10..13]);
++            words.extend_from_slice(&r[19..]);
++        } else {
++            words.extend_from_slice(r);
++        }
++    }
++    Some(Block { words, stride, low, high })
++}
++
++// All pointers are private to pv_store.py. Input lives only for this call.
++#[no_mangle]
++pub unsafe extern "C" fn pv_block_new(p: *const [u64; FULL], n: usize) -> *mut Block {
++    if p.is_null() || n == 0 || n > LIMIT { return std::ptr::null_mut(); }
++    match encode(std::slice::from_raw_parts(p,n)) {
++        Some(b) => Box::into_raw(Box::new(b)),
++        None => std::ptr::null_mut(),
++    }
++}
++
++#[no_mangle]
++pub unsafe extern "C" fn pv_block_stride(p:*const Block)->usize { (*p).stride * 8 }
++
++#[no_mangle]
++pub unsafe extern "C" fn pv_block_data(p:*const Block)->*const u64 { (*p).words.as_ptr() }
++
++#[no_mangle]
++pub unsafe extern "C" fn pv_block_find(p:*const Block, line:i64, out:*mut u32, capacity:usize)->usize {
++    let b=&*p;
++    if line < b.low || line > b.high || out.is_null() { return 0; }
++    let mut count=0;
++    for (i,row) in b.words.chunks_exact(b.stride).enumerate() {
++        if row[0] as i64 == line && count < capacity {
++            out.add(count).write(i as u32);
++            count+=1;
++        }
++    }
++    count
++}
++
++#[no_mangle]
++pub unsafe extern "C" fn pv_block_free(p:*mut Block) {
++    if !p.is_null() { drop(Box::from_raw(p)); }
++}
++
++#[test]
++fn record_layout() {
++    let mut row=[0u64;FULL];
++    row[0]=(-1i64) as u64;
++    for i in [1,2,3,10,11,12,19,20,21,22] { row[i]=i as u64; }
++    let b=encode(&[row]).unwrap();
++    assert_eq!(b.words,vec![u64::MAX,1,2,3,10,11,12,19,20,21,22]);
++    let mut idx=[99u32;1];
++    unsafe { assert_eq!(pv_block_find(&b,-1,idx.as_mut_ptr(),1),1); }
++    assert_eq!(idx[0],0);
++    row[18]=(-0.0f64).to_bits();
++    assert_eq!(encode(&[row]).unwrap().words.as_slice(),&row[..]);
++    assert!(encode(&[]).is_none());
++}
+diff --git a/src/pathview/store_bench.py b/src/pathview/store_bench.py
+new file mode 100644
+index 0000000..ecfefa7
+--- /dev/null
++++ b/src/pathview/store_bench.py
+@@ -0,0 +1,43 @@
++"""Measure the same geometry in separate Linux processes, without machine I/O."""
++import os,sys,time,resource,json,subprocess
++from types import SimpleNamespace
++
++def measure(mode,n):
++    from store_checks import pv,env
++    import gcode
++    os.environ['LINUXCNC_PATHVIEW_STORE']='1' if mode=='rust' else '0'
++    t=time.perf_counter()
++    v=SimpleNamespace(rotation_xy=17.,g5x_offset_x=2.,g5x_offset_y=-3.,
++                      preview_zero_rxy=[],is_foam=False)
++    v.traverse,v.feed,v.arcfeed=pv.create()
++    if mode=='rust' and not isinstance(v.feed,pv.Segments):
++        raise RuntimeError('Rust unavailable')
++    prev=(0.,)*9
++    for i in range(n):
++        pt=(i/1024.,(i%1024)/128.,-(i%27)/1000.)+(0.,)*6
++        v.feed.append((i+1,prev,pt,12.5,(0.,0.,0.)))
++        prev=pt
++    t1=time.perf_counter()
++    env['gcode']=gcode
++    v.unrotate_preview=lambda: env['unrotate_preview'](v)
++    env['calc_extents'](v)
++    t2=time.perf_counter()
++    assert len(list(pv.matches(v.feed,n)))==1
++    t3=time.perf_counter()
++    stats=dict(mode=mode,segments=n,append_s=t1-t,extents_s=t2-t1,
++               lookup_ms=(t3-t2)*1000,peak_RSS_KiB=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
++               bounds=[v.min_extents,v.max_extents,v.min_extents_zero_rxy,v.max_extents_zero_rxy])
++    print(json.dumps(stats))
++
++if __name__=='__main__':
++    n=int(sys.argv[1]) if len(sys.argv)>1 else 100000
++    if not 1<=n<=5000000: raise SystemExit('range 1..5000000')
++    if len(sys.argv)>2:
++        measure(sys.argv[2],n)
++    else:
++        rows=[]
++        for name in ('stock','rust'):
++            out=subprocess.check_output([sys.executable,__file__,str(n),name],text=True)
++            rows.append(json.loads(out.strip().splitlines()[-1]))
++        if rows[0]['bounds']!=rows[1]['bounds']: raise SystemExit("extent mismatch")
++        print(json.dumps(rows,indent=2))
+diff --git a/src/pathview/store_checks.py b/src/pathview/store_checks.py
+new file mode 100644
+index 0000000..613e910
+--- /dev/null
++++ b/src/pathview/store_checks.py
+@@ -0,0 +1,126 @@
++"""Exercise actual GLCanon methods without a display; optionally use the built .so."""
++import ast,ctypes as C,math,os,sys,unittest
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import patch
++root=Path(__file__).resolve().parents[2]
++folder=root/'lib/python/rs274'
++sys.path.insert(0,str(folder))
++import pv_store as pv
++from pv_store import FULL,XYZ,LIMIT
++
++class Reference:
++    """Independent Python test implementation of the block ABI."""
++    def __init__(self):
++        self.data={}
++    def pv_block_new(self,raw,n):
++        rows=list(FULL.iter_unpack(bytes(raw)[:FULL.size*n]))
++        small=all(all(x==0 and math.copysign(1,x)==1 for x in r[4:10]+r[13:19]) for r in rows)
++        fmt=XYZ if small else FULL
++        packed=b''.join(fmt.pack(*(r[:4]+r[10:13]+r[19:] if small else r)) for r in rows)
++        buf=C.create_string_buffer(packed)
++        ptr=C.addressof(buf)
++        self.data[ptr]=(buf,fmt.size,[r[0] for r in rows])
++        return ptr
++    def pv_block_free(self,p):
++        del self.data[p]
++    def pv_block_data(self,p): return p
++    def pv_block_stride(self,p): return self.data[p][1]
++    def pv_block_find(self,p,line,out,cap):
++        ids=[i for i,v in enumerate(self.data[p][2]) if v==line]
++        for j,i in enumerate(ids): out[j]=i
++        return len(ids)
++
++def methods():
++    s=ast.parse((folder/'glcanon.py').read_text(encoding='utf8'))
++    cls=next(n for n in s.body if isinstance(n,ast.ClassDef) and n.name=='GLCanon')
++    names={'unrotate_preview','draw_lines','calc_extents'}
++    mod=ast.Module(body=[f for f in cls.body if isinstance(f,ast.FunctionDef) and f.name in names],type_ignores=[])
++    def draw(geo,rows,select):
++        assert isinstance(rows,list)
++        calls.append((geo,len(rows),select,rows[0],rows[-1]))
++    env=dict(math=math,pv_store=pv,linuxcnc=SimpleNamespace(draw_lines=draw))
++    exec(compile(mod,'glcanon.py','exec'),env)
++    return env
++
++calls=[]
++env=methods()
++native='--native' in sys.argv
++if native:
++    sys.argv.remove('--native')
++    lib=pv.backend()
++    if not lib: raise RuntimeError("Rust backend required")
++else: lib=Reference()
++
++def row(i):
++    p=(i+0.1234567890123,2.0,-4.0)+(0.,)*6
++    return (i%13-1,p,(p[0]+0.25,)+p[1:],2.125,(0.5,1.,2.))
++
++class Check(unittest.TestCase):
++    def test_chunks(self):
++        a=pv.Segments(lib)
++        for i in range(LIMIT+7): a.append(row(i))
++        self.assertEqual(a[0],row(0))
++        self.assertEqual(a[-1],row(LIMIT+6))
++        self.assertEqual(a[LIMIT-1:LIMIT+1],[row(LIMIT-1),row(LIMIT)])
++        a.seal()
++        self.assertEqual([b.fmt.size for b in a.blocks],[88,88])
++        a.append(row(1))
++        a.seal()
++        self.assertEqual(a[-1],row(1))
++        self.assertEqual(list(pv.matches(a,0)),[r for r in a if r[0]==0])
++        self.assertEqual(list(a.matching(-500)),[])
++        calls.clear()
++        env['draw_lines'](SimpleNamespace(geometry='XYZ'),a,1)
++        self.assertEqual([x[1] for x in calls],[LIMIT,7,1])
++        self.assertEqual(calls[1][3],row(LIMIT))
++        self.assertTrue(all(x[2]==1 for x in calls))
++        with self.assertRaises(IndexError): a[len(a)]
++    def test_nine_axes(self):
++        a=pv.Segments(lib,True)
++        p=tuple(float(i) for i in range(9))
++        r=(-1,p,p[::-1],(0.,1.,2.))
++        a.append(r)
++        a.seal()
++        self.assertEqual(a.blocks[0].fmt.size,184)
++        self.assertEqual(list(a),[r])
++        self.assertEqual(list(a.matching(-1)),[r])
++        with self.assertRaises(ValueError): a.append((1,p[:3],p,p[:3]))
++    def test_rotation(self):
++        for angle in (0,27,-90,180):
++            f=[row(1),row(2)]
++            a=[row(3)]
++            t=[row(0)[:3]+row(0)[-1:]]
++            v=SimpleNamespace(feed=f,arcfeed=a,traverse=t,rotation_xy=angle,
++                    g5x_offset_x=3.14,g5x_offset_y=-1.75,preview_zero_rxy=[])
++            env['unrotate_preview'](v)
++            expected=v.preview_zero_rxy
++            for name in ('feed','arcfeed','traverse'):
++                data=pv.Segments(lib,name=='traverse')
++                for r in getattr(v,name): data.append(r)
++                data.seal()
++                setattr(v,name,data)
++            env['unrotate_preview'](v)
++            self.assertEqual(list(v.preview_zero_rxy),expected)
++            self.assertEqual(v.preview_zero_rxy[-1],expected[-1])
++            if native and os.getenv("PV_TEST_GCODE"):
++                import gcode
++                self.assertEqual(gcode.calc_extents(v.preview_zero_rxy),gcode.calc_extents(expected))
++                self.assertEqual(gcode.calc_extents(v.arcfeed,v.feed,v.traverse),gcode.calc_extents(a,f,t))
++    def test_empty(self):
++        v=SimpleNamespace(feed=pv.Segments(lib),arcfeed=pv.Segments(lib),traverse=pv.Segments(lib,True))
++        env['calc_extents'](v)
++        self.assertEqual(v.min_extents,[0,0,0])
++        self.assertEqual(v.max_extents_zero_rxy,[0,0,0])
++    def test_stock(self):
++        with patch.dict(os.environ,LINUXCNC_PATHVIEW_STORE="0"):
++            self.assertEqual(pv.create(),([],[],[]))
++            self.assertEqual(list(pv.matches([row(1),row(2)],0)),[row(1)])
++    def test_signed_zero(self):
++        a=pv.Segments(lib)
++        r=row(1)
++        a.append((r[0],r[1][:-1]+(-0.0,),*r[2:]))
++        a.seal()
++        self.assertEqual(math.copysign(1,a[0][1][-1]),-1)
++
++if __name__=='__main__': unittest.main()
