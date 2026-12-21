@@ -1,4 +1,6 @@
-# LinuxCNC PathView
+# LinuxCNC-RS
+
+项目目标是逐步将 LinuxCNC 全栈迁移到 Rust，兼容原有 INI、HAL 和预览界面。[迁移计划与验证方法](src/rust/README.md)列出了控制核心、解释器、驱动和 UI 的进度。当前默认运动控制仍由原版 C 模块执行。
 
 基于 [LinuxCNC v2.9.10](https://github.com/LinuxCNC/linuxcnc/tree/v2.9.10) 的独立开发版，源码基线为 `86cdca76fa2a36274c432caa21952b23c267989a`。此仓库直接包含 LinuxCNC 源码及 PathView 改动。上游自动化工作流保存在 `.github/upstream-workflows/` 下以避免自动执行。
 
@@ -18,7 +20,24 @@ Debian 12 独立包使用 `src/pathview/package.sh` 和 `/opt/linuxcnc-pathview`
 
 ## 存储变化
 
-GLCanon 的 traverse、feed、arcfeed 改用 Rust 分块存储，保留 dwells 和原解释器。每块最多 4096 段。三轴记录每段 88 字节，包含 64 位源行号、双精度起终点 XYZ、进给和刀具偏移。块内如存在其他轴数据，则用完整九轴格式，每段 184 字节。这里仅统计净数据。范围计算仍用官方 gcode.calc_extents，反旋转数据按需生成。高亮由 Rust 按块筛选重复行号。绘图时按块还原 C++ 接口所需的 Python 列表。自定义控件若会修改、拼接刀段列表或严格检查 list 类型，需要单独验证。
+GLCanon 的 traverse、feed、arcfeed 使用 Rust 分块存储，保留 dwells 和原解释器。每块最多 4096 段。三轴记录每段 88 字节，包含 64 位源行号、双精度起终点 XYZ、进给和刀具偏移。块内如存在其他轴数据，则用完整九轴格式，每段 184 字节。这里仅统计净数据。自定义控件若会修改、拼接刀段列表或严格检查 list 类型，需要单独验证。
+
+Rust 批量写入圆弧离散点，补齐连续直线的共享端点，并直接计算普通范围和反旋转范围。Linux 上兼容的 XYZ 紧凑块直接生成 OpenGL 线条和选取名称，沿用显示列表。九轴块、自定义几何等不支持的情况仍由 C++ 绘制。高亮按块筛选重复行号。
+
+## 仿真对比
+
+预览扩展提供批量直线回调，按当前偏移和旋转状态将最多 1024 个连续 G0 或 G1 点送到 Rust。设置 `LINUXCNC_PATHVIEW_BATCH=0` 可恢复逐段回调。AXIS、Gremlin、Qt 复用 Rust 计算路程和预估时间。这里不修改实际进给控制。
+
+GMOCCAPY 使用的 Gremlin 可在仿真中试用 `LINUXCNC_PATHVIEW_LOAD=1 linuxcnc-pathview`。它用独立进程解析文件，主界面只发布最近一次请求的结果。依赖默认 Rust 存储，默认关闭。AXIS 和 Qt 仍在原线程解析。此选项与下方 ASYNC 分块编码开关独立。
+
+在相同仿真配置下分别启动，打开同一 NC 文件。每轮退出后再启动下一轮。
+
+    LINUXCNC_PATHVIEW_PROFILE=1 LINUXCNC_PATHVIEW_STORE=0 linuxcnc-pathview
+    LINUXCNC_PATHVIEW_PROFILE=1 linuxcnc-pathview
+    LINUXCNC_PATHVIEW_PROFILE=1 LINUXCNC_PATHVIEW_DRAW=0 linuxcnc-pathview
+    LINUXCNC_PATHVIEW_PROFILE=1 LINUXCNC_PATHVIEW_ASYNC=1 linuxcnc-pathview
+
+终端输出 parse_ms（解释和回调）、bounds_ms（等待分块完成及计算范围）、display_lists_ms（构建显示列表的 CPU 耗时）。这些时间不包含完整界面启动和 GPU 执行时间。DRAW=0 只关闭 Rust 直接绘制。ASYNC=1 仅将满块编码放到后台，每类刀段最多一个待完成任务，默认关闭。解释器、界面回调和 OpenGL 仍在调用线程运行。
 
 ## 存储开关
 

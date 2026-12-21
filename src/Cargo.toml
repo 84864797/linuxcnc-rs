@@ -1,0 +1,4 @@
+[workspace]
+resolver = "2"
+members = ["pathview", "rust/motion", "rust/planner"]
+default-members = ["rust/motion", "rust/planner"]

@@ -526,7 +526,7 @@ TARGETS += ../bin/halshow
 # And make userspace depend on $(TARGETS)
 # PathView is built into the regular user-space install. No Cargo downloads.
 PV_CACHE := ../lib/python/rs274/libpathview_cache.so
-$(PV_CACHE): pathview/src/lib.rs pathview/src/store.rs
+$(PV_CACHE): pathview/src/lib.rs pathview/src/store.rs pathview/src/preview.rs
 	rustc --edition=2021 --crate-type cdylib --crate-name pathview_cache -C opt-level=3 -o $@ $<
 
 userspace: $(TARGETS) $(PV_CACHE)

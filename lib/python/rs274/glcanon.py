@@ -26,6 +26,8 @@ import array
 import gcode
 import os
 import re
+import sys
+import time
 from functools import reduce
 
 def minmax(*args):
@@ -79,6 +81,7 @@ limiticon = array.array('B',
            0,   0,    0, 0])
 
 class GLCanon(Translated, ArcsToSegmentsMixin):
+    _pv_linear = pv_store.linear
     lineno = -1
     def __init__(self, colors, geometry, is_foam=0):
         self.traverse, self.feed, self.arcfeed = pv_store.create()
@@ -182,8 +185,9 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
 
     def draw_lines(self, lines, for_selection, j=0, geometry=None):
         if isinstance(lines, pv_store.Segments):
-            # pydraw_lines requires a real PyList. Each row has both endpoints.
-            for batch in lines.batches():
+            # Rust draws compatible blocks in order. Only fallback blocks
+            # become Python lists for the legacy C++ geometry code.
+            for batch in lines.batches(geometry or self.geometry, for_selection):
                 linuxcnc.draw_lines(geometry or self.geometry, batch, for_selection)
             return
         return linuxcnc.draw_lines(geometry or self.geometry, lines, for_selection)
@@ -227,9 +231,13 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
             self.min_extents_notool_zero_rxy = \
             self.max_extents_notool_zero_rxy = [0,0,0]
             return
-        self.min_extents, self.max_extents, self.min_extents_notool, self.max_extents_notool = gcode.calc_extents(self.arcfeed, self.feed, self.traverse)
+        groups = (self.arcfeed, self.feed, self.traverse)
+        extents = pv_store.bounds(groups) or gcode.calc_extents(*groups)
+        self.min_extents, self.max_extents, self.min_extents_notool, self.max_extents_notool = extents
         self.unrotate_preview()
-        self.min_extents_zero_rxy, self.max_extents_zero_rxy, self.min_extents_notool_zero_rxy, self.max_extents_notool_zero_rxy = gcode.calc_extents(self.preview_zero_rxy)
+        preview = self.preview_zero_rxy
+        rotated = pv_store.bounds(preview.groups, preview) if isinstance(preview, pv_store.Unrotated) else None
+        self.min_extents_zero_rxy, self.max_extents_zero_rxy, self.min_extents_notool_zero_rxy, self.max_extents_notool_zero_rxy = rotated or gcode.calc_extents(preview)
         if self.is_foam:
             min_z = min(self.foam_z, self.foam_w)
             max_z = max(self.foam_z, self.foam_w)
@@ -333,6 +341,11 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
         feedrate = self.feedrate
         to = (self.xo, self.yo, self.zo)
         append = self.arcfeed_append
+        if (isinstance(self.arcfeed, pv_store.Segments) and append == self.arcfeed.append
+                and self.arcfeed.append_chain(lineno, lo, segs, feedrate, to)):
+            if segs:
+                self.lo = segs[-1]
+            return
         for l in segs:
             append((lineno, lo, l, feedrate, to))
             lo = l
@@ -1952,6 +1965,7 @@ class GlCanonDraw:
         glEndList()
 
     def make_main_list(self, unused=None):
+        started = time.perf_counter()
         program = self.dlist('program_norapids')
         rapids = self.dlist('program_rapids')
         glNewList(program, GL_COMPILE)
@@ -1961,15 +1975,37 @@ class GlCanonDraw:
         glNewList(rapids, GL_COMPILE)
         if self.canon: self.canon.draw(0, False)
         glEndList()
+        if os.getenv("LINUXCNC_PATHVIEW_PROFILE") == "1":
+            print("[PathView] display_lists_ms=%.3f" %
+                  ((time.perf_counter()-started)*1000), file=sys.stderr)
 
     def load_preview(self, f, canon, *args):
         self._invalidate_pathview()
         self.set_canon(canon)
-        result, seq = gcode.parse(f, canon, *args)
+        started = time.perf_counter()
+        parser = gcode.parse
+        if (type(canon).__dict__.get("_pv_batch_enabled", False)
+                and isinstance(canon.feed, pv_store.Segments)
+                and isinstance(canon.traverse, pv_store.Segments)
+                and canon.straight_feed == GLCanon.straight_feed.__get__(canon)
+                and canon.straight_traverse == GLCanon.straight_traverse.__get__(canon)
+                and canon.rotate_and_translate == Translated.rotate_and_translate.__get__(canon)
+                and canon.feed_append == canon.feed.append
+                and canon.traverse_append == canon.traverse.append
+                and os.getenv("LINUXCNC_PATHVIEW_BATCH", "1") != "0"):
+            parser = getattr(gcode, "parse_pathview", parser)
+        result, seq = parser(f, canon, *args)
+        parsed = time.perf_counter()
 
         if result <= gcode.MIN_ERROR:
             self.canon.progress.nextphase(1)
+            before_bounds = time.perf_counter()
             canon.calc_extents()
+            if os.getenv("LINUXCNC_PATHVIEW_PROFILE") == "1":
+                elapsed = time.perf_counter()-before_bounds
+                print("[PathView] backend=%s segments=%d parse_ms=%.3f bounds_ms=%.3f" %
+                      (type(canon.feed).__name__, len(canon.feed)+len(canon.arcfeed)+len(canon.traverse),
+                       (parsed-started)*1000, elapsed*1000), file=sys.stderr)
             self.stale_dlist('program_rapids')
             self.stale_dlist('program_norapids')
             self.stale_dlist('select_rapids')

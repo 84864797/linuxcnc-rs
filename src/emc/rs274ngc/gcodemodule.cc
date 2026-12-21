@@ -17,6 +17,7 @@
 //    Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include <sys/time.h>
+#include <stdint.h>
 
 #include <Python.h>
 #include <structmember.h>
@@ -152,8 +153,37 @@ static InterpBase *pinterp;
 
 #define callmethod(o, m, f, ...) PyObject_CallMethod((o), (char*)(m), (char*)(f), ## __VA_ARGS__)
 
-static void maybe_new_line(int sequence_number=pinterp->sequence_number());
-static void maybe_new_line(int sequence_number) {
+// Preview extension only. Keep next_line notifications, but coalesce
+// consecutive G0 or G1 callbacks until a modal operation or a read barrier.
+struct PreviewBatch {
+    struct Move { int64_t line; double point[9]; };
+    static_assert(sizeof(Move) == 80, "PathView wire layout");
+    Move rows[1024];
+    int count = 0;
+    bool enabled = false, rapid = false;
+    void flush() {
+        if (!count || interp_error) return;
+        PyObject *bytes = PyBytes_FromStringAndSize(
+            reinterpret_cast<const char *>(rows), count * sizeof(Move));
+        count = 0;
+        PyObject *r = bytes ? callmethod(callback, "_pv_linear", "iO", int(rapid), bytes) : nullptr;
+        Py_XDECREF(bytes);
+        if (!r) ++interp_error;
+        Py_XDECREF(r);
+    }
+    void append(bool traverse, const Move &move) {
+        if (rapid != traverse) flush();
+        if (interp_error) return;
+        rapid = traverse;
+        rows[count++] = move;
+        if (count == 1024) flush();
+    }
+};
+static PreviewBatch preview;
+
+static void maybe_new_line(int sequence_number=pinterp->sequence_number(), bool linear=false);
+static void maybe_new_line(int sequence_number, bool linear) {
+    if (!linear) preview.flush();
     if(!pinterp) return;
     if(interp_error) return;
     if(sequence_number == last_sequence_number)
@@ -226,8 +256,10 @@ void STRAIGHT_FEED(int line_number,
     _pos_a=a; _pos_b=b; _pos_c=c;
     _pos_u=u; _pos_v=v; _pos_w=w;
     if(metric) { x /= 25.4; y /= 25.4; z /= 25.4; u /= 25.4; v /= 25.4; w /= 25.4; }
-    maybe_new_line(line_number);
+    maybe_new_line(line_number, true);
     if(interp_error) return;
+    if (preview.enabled)
+        return preview.append(false, {line_number, {x,y,z,a,b,c,u,v,w}});
     PyObject *result =
         callmethod(callback, "straight_feed", "fffffffff",
                             x, y, z, a, b, c, u, v, w);
@@ -243,8 +275,10 @@ void STRAIGHT_TRAVERSE(int line_number,
     _pos_a=a; _pos_b=b; _pos_c=c;
     _pos_u=u; _pos_v=v; _pos_w=w;
     if(metric) { x /= 25.4; y /= 25.4; z /= 25.4; u /= 25.4; v /= 25.4; w /= 25.4; }
-    maybe_new_line(line_number);
+    maybe_new_line(line_number, true);
     if(interp_error) return;
+    if (preview.enabled)
+        return preview.append(true, {line_number, {x,y,z,a,b,c,u,v,w}});
     PyObject *result =
         callmethod(callback, "straight_traverse", "fffffffff",
                             x, y, z, a, b, c, u, v, w);
@@ -715,7 +749,7 @@ CANON_MOTION_MODE GET_EXTERNAL_MOTION_CONTROL_MODE() { return motion_mode; }
 void SET_NAIVECAM_TOLERANCE(double tolerance) { }
 
 #define RESULT_OK (result == INTERP_OK || result == INTERP_EXECUTE_FINISH)
-static PyObject *parse_file(PyObject *self, PyObject *args) {
+static PyObject *parse_impl(PyObject *self, PyObject *args) {
     char *f;
     char *unitcode=0, *initcode=0, *interpname=0;
     PyObject *initcodes=0;
@@ -789,6 +823,8 @@ static PyObject *parse_file(PyObject *self, PyObject *args) {
         result = pinterp->read();
         gettimeofday(&t1, NULL);
         if(t1.tv_sec > t0.tv_sec + wait) {
+            preview.flush();
+            if(interp_error) goto out_error;
             if(check_abort()) return NULL;
             t0 = t1;
         }
@@ -797,6 +833,7 @@ static PyObject *parse_file(PyObject *self, PyObject *args) {
         result = pinterp->execute();
     }
 out_error:
+    preview.flush();
     if(pinterp)
     {
         auto interp = dynamic_cast<Interp*>(pinterp);
@@ -826,6 +863,28 @@ out_error:
     return retval;
 }
 
+
+static PyObject *parse_guarded(PyObject *self, PyObject *args, bool batch) {
+    // The interpreter and callback are process-global; reject nested parses
+    // before PyArg_ParseTuple can overwrite the active callback.
+    static bool busy = false;
+    if (busy) {
+        PyErr_SetString(PyExc_RuntimeError, "gcode preview parser already active");
+        return nullptr;
+    }
+    busy = true;
+    preview.enabled = batch;
+    PyObject *result = parse_impl(self, args);
+    preview.count = 0;
+    preview.enabled = busy = false;
+    return result;
+}
+static PyObject *parse_file(PyObject *self, PyObject *args) {
+    return parse_guarded(self, args, false);
+}
+static PyObject *parse_pathview(PyObject *self, PyObject *args) {
+    return parse_guarded(self, args, true);
+}
 
 static int maxerror = -1;
 
@@ -1058,6 +1117,7 @@ static PyObject *rs274_arc_to_segments(PyObject *self, PyObject *args) {
 
 static PyMethodDef gcode_methods[] = {
     {"parse", (PyCFunction)parse_file, METH_VARARGS, "Parse a G-Code file"},
+    {"parse_pathview", (PyCFunction)parse_pathview, METH_VARARGS, "Batch linear preview callbacks"},
     {"strerror", (PyCFunction)rs274_strerror, METH_VARARGS,
         "Convert a numeric error to a string"},
     {"calc_extents", (PyCFunction)rs274_calc_extents, METH_VARARGS,

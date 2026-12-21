@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Private immutable blocks. Preserve IEEE-754 bits, including signed zero.
 // Full native-endian wire row: i64 line, 9+9 positions, feed, 3 offsets.
+#[path = "preview.rs"]
+mod preview;
+
 const FULL: usize = 23;
 const XYZ: usize = 11;
 const LIMIT: usize = 4096;
@@ -34,6 +37,24 @@ fn encode(rows: &[[u64; FULL]]) -> Option<Block> {
 }
 
 // All pointers are private to pv_store.py. Input lives only for this call.
+#[no_mangle]
+pub unsafe extern "C" fn pv_restore_block(data: *const u8, bytes: usize, width: usize) -> *mut Block {
+    if data.is_null() || ![XYZ * 8, FULL * 8].contains(&width)
+        || bytes == 0 || bytes % width != 0 || bytes / width > LIMIT {
+        return std::ptr::null_mut();
+    }
+    let stride = width / 8;
+    let mut words = vec![0u64; bytes / 8];
+    std::ptr::copy_nonoverlapping(data, words.as_mut_ptr().cast::<u8>(), bytes);
+    let mut low = i64::MAX;
+    let mut high = i64::MIN;
+    for row in words.chunks_exact(stride) {
+        low = low.min(row[0] as i64);
+        high = high.max(row[0] as i64);
+    }
+    Box::into_raw(Box::new(Block { words, stride, low, high }))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pv_block_new(p: *const [u64; FULL], n: usize) -> *mut Block {
     if p.is_null() || n == 0 || n > LIMIT { return std::ptr::null_mut(); }

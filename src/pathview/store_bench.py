@@ -17,6 +17,8 @@ def measure(mode,n):
         pt=(i/1024.,(i%1024)/128.,-(i%27)/1000.)+(0.,)*6
         v.feed.append((i+1,prev,pt,12.5,(0.,0.,0.)))
         prev=pt
+    if isinstance(v.feed,pv.Segments):
+        v.feed.seal()
     t1=time.perf_counter()
     env['gcode']=gcode
     v.unrotate_preview=lambda: env['unrotate_preview'](v)
@@ -26,7 +28,23 @@ def measure(mode,n):
     t3=time.perf_counter()
     stats=dict(mode=mode,segments=n,append_s=t1-t,extents_s=t2-t1,
                lookup_ms=(t3-t2)*1000,peak_RSS_KiB=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-               bounds=[v.min_extents,v.max_extents,v.min_extents_zero_rxy,v.max_extents_zero_rxy])
+               bounds=[v.min_extents,v.max_extents,v.min_extents_zero_rxy,v.max_extents_zero_rxy,
+                       v.min_extents_notool,v.max_extents_notool,
+                       v.min_extents_notool_zero_rxy,v.max_extents_notool_zero_rxy])
+    # Measure the callback independently of arc interpolation and file I/O.
+    v.arcfeed_append=v.arcfeed.append
+    v.lo=(0.,)*9
+    v.feedrate=5.
+    v.xo,v.yo,v.zo=1.,2.,3.
+    points=[(i/128.,float(i%57),-3.)+(0.,)*6 for i in range(1,101)]
+    start=time.perf_counter()
+    for i in range(0,n,100):
+        v.lineno=i+1
+        env['straight_arcsegments'](v,points[:min(n-i,100)])
+    if isinstance(v.arcfeed,pv.Segments):
+        v.arcfeed.seal()
+    stats['arc_callback_s']=time.perf_counter()-start
+    assert len(v.arcfeed)==n and v.arcfeed[-1][2]==points[(n-1)%100]
     print(json.dumps(stats))
 
 if __name__=='__main__':

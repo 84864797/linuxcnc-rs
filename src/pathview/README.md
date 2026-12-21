@@ -21,8 +21,18 @@ This is independent of LINUXCNC_PATHVIEW=0, which controls the framebuffer.
 Each XYZ row uses 88 payload bytes, a block with other axes uses 184 per
 row. These are native-endian f64 records, not a persistent file format.
 pv_store.Segments is an append-only Sequence, not a mutable list.
-Only actual Python lists are passed to the upstream C++ draw_lines call.
-Rotated extents use the original gcode extension over a lazy sequence.
+Rust expands connected segments and batches of arc endpoints. The Rust
+bounds pass uses the final endpoint of each group for ordinary extents,
+but only the last nonempty group for the combined unrotated sequence.
+Linux XYZ display lists can consume compact blocks directly. Unsupported
+geometry and nine-axis blocks still use the original C++ list interface.
+LINUXCNC_PATHVIEW_DRAW=0 disables direct drawing. LINUXCNC_PATHVIEW_ASYNC=1
+queues full block encoding on a single worker (one pending job per group).
+This encoding option does not move parsing, frontend callbacks or GL.
+LINUXCNC_PATHVIEW_LOAD=1 separately enables experimental subprocess loading
+for Gremlin. LINUXCNC_PATHVIEW_BATCH=0 restores per-move callbacks for
+comparison with the preview extension's native G0/G1 batching.
+LINUXCNC_PATHVIEW_PROFILE=1 logs parse, bounds and display list timings.
 Check downstream consumers for list identity, mutation or concatenation.
 The build runs Rust and native ABI tests and a separate-process 100k-row
 benchmark. Compare append, extents, lookup and peak RSS separately.

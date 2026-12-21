@@ -77,7 +77,10 @@ class DummyProgress:
     def nextphase(self, unused): pass
     def progress(self): pass
 
+from rs274 import pv_store
+
 class StatCanon(rs274.glcanon.GLCanon, rs274.interpret.StatMixin):
+    _pv_batch_enabled = True
     def __init__(self, colors, geometry, lathe_view_option, stat, random):
         rs274.glcanon.GLCanon.__init__(self, colors, geometry)
         rs274.interpret.StatMixin.__init__(self, stat, random)
@@ -185,6 +188,8 @@ class Gremlin(Gtk.DrawingArea,rs274.glcanon.GlCanonDraw,glnav.GlNavBase):
         self.show_limits = True
         self.show_extents_option = True
         self.gcode_properties = None
+        self._pv_job = None
+        self.connect("destroy", self._cancel_preview)
         self.show_live_plot = True
         self.show_velocity = True
         self.metric_units = True
@@ -307,7 +312,43 @@ class Gremlin(Gtk.DrawingArea,rs274.glcanon.GlCanonDraw,glnav.GlNavBase):
             return
         return getattr(self, 'set_view_%s' % self.current_view)()
 
+    def _cancel_preview(self, *args):
+        if self._pv_job is not None:
+            self._pv_job.cancel()
+            self._pv_job = None
+
+    def _check_preview(self, job):
+        if self._pv_job is not job:
+            return False
+        if not job.future.done():
+            return True
+        self._pv_job = None
+        try:
+            canon = job.future.result()
+            self._publish_preview(canon)
+        except Exception as err:
+            self.gcode_properties = None
+            message = "Preview %s: %s" % (self._current_file, err)
+            print(message, file=sys.stderr)
+            if hasattr(self, "gstat"):
+                self.emit("gcode-error", message)
+        if hasattr(self, "gstat"):
+            self.gstat.emit("graphics-gcode-properties", self.gcode_properties)
+        return False
+
+    @rs274.glcanon.with_context
+    def _publish_preview(self, canon):
+        # A redraw during loading may have compiled empty lists.
+        for name in ("program_rapids", "program_norapids", "select_rapids",
+                     "select_norapids", "highlight"):
+            self.stale_dlist(name)
+        self.set_canon(canon)
+        self.set_current_view()
+        self.queue_draw()
+        self.calculate_gcode_properties(canon)
+
     def load(self,filename = None):
+        self._cancel_preview()
         s = self.stat
         s.poll()
         if not filename and s.file:
@@ -322,8 +363,6 @@ class Gremlin(Gtk.DrawingArea,rs274.glcanon.GlCanonDraw,glnav.GlNavBase):
             canon = StatCanon(self.colors, self.get_geometry(),self.lathe_option, s, random)
             parameter = self.inifile.find("RS274NGC", "PARAMETER_FILE")
             temp_parameter = os.path.join(td, os.path.basename(parameter or "linuxcnc.var"))
-            if parameter:
-                shutil.copy(parameter, temp_parameter)
             canon.parameter_file = temp_parameter
 
             unitcode = "G%d" % (20 + (s.linear_units == 1))
@@ -335,6 +374,20 @@ class Gremlin(Gtk.DrawingArea,rs274.glcanon.GlCanonDraw,glnav.GlNavBase):
             for i in (3,6,14,7,5,4,9,12,10,16,8,11,13,15):
                 if active_gcodes[i] > -1:
                     initcode = initcode + 'G' + str(active_gcodes[i]/10) + ' '
+            if (os.getenv("LINUXCNC_PATHVIEW_LOAD") == "1"
+                    and isinstance(canon.feed, pv_store.Segments)):
+                from rs274.pv_async import Job
+                self.gcode_properties = None
+                self.set_canon(None)
+                for name in ("program_rapids", "program_norapids", "select_rapids",
+                             "select_norapids", "highlight"):
+                    self.stale_dlist(name)
+                self.queue_draw()
+                self._pv_job = Job(canon, filename, parameter, (unitcode, initcode))
+                GLib.timeout_add(30, self._check_preview, self._pv_job)
+                return
+            if parameter:
+                shutil.copy(parameter, temp_parameter)
             result, seq = self.load_preview(filename, canon, unitcode, initcode)
             if result > gcode.MIN_ERROR:
                 self.report_gcode_error(result, seq, filename)
@@ -355,10 +408,6 @@ class Gremlin(Gtk.DrawingArea,rs274.glcanon.GlCanonDraw,glnav.GlNavBase):
         return v*lu
 
     def calculate_gcode_properties(self, canon):
-        def dist(xxx_todo_changeme, xxx_todo_changeme1):
-            (x,y,z) = xxx_todo_changeme
-            (p,q,r) = xxx_todo_changeme1
-            return ((x-p)**2 + (y-q)**2 + (z-r)**2) ** .5
         def from_internal_units(pos, unit=None):
             if unit is None:
                 unit = self.stat.linear_units
@@ -389,7 +438,10 @@ class Gremlin(Gtk.DrawingArea,rs274.glcanon.GlCanonDraw,glnav.GlNavBase):
                 props['name'] = name
 
             size = os.stat(loaded_file).st_size
-            lines = sum(1 for line in open(loaded_file))
+            lines = getattr(canon, "_pv_lines", None)
+            if lines is None:
+                with open(loaded_file) as stream:
+                    lines = sum(1 for line in stream)
             props['size'] = "%(size)s bytes\n%(lines)s gcode lines" % {'size': size, 'lines': lines}
 
             if self.metric_units:
@@ -406,14 +458,7 @@ class Gremlin(Gtk.DrawingArea,rs274.glcanon.GlCanonDraw,glnav.GlNavBase):
             mf = max_speed
             #print canon.traverse[0]
 
-            g0 = sum(dist(l[1][:3], l[2][:3]) for l in canon.traverse)
-            g1 = (sum(dist(l[1][:3], l[2][:3]) for l in canon.feed) +
-                sum(dist(l[1][:3], l[2][:3]) for l in canon.arcfeed))
-            gt = (sum(dist(l[1][:3], l[2][:3])/min(mf, l[3]) for l in canon.feed) +
-                sum(dist(l[1][:3], l[2][:3])/min(mf, l[3])  for l in canon.arcfeed) +
-                sum(dist(l[1][:3], l[2][:3])/mf  for l in canon.traverse) +
-                canon.dwell_time
-                )
+            g0, g1, gt = pv_store.program_metrics(canon, mf)
 
             props['g0'] = "%f %s".replace("%f", fmt) % (self.from_internal_linear_unit(g0, conv), units)
             props['g1'] = "%f %s".replace("%f", fmt) % (self.from_internal_linear_unit(g1, conv), units)

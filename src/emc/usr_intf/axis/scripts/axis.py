@@ -1062,7 +1062,10 @@ class Progress:
             root_window.tk.call(".info.progress", "itemconfigure", text,
                 "-text", text)
 
+from rs274 import pv_store
+
 class AxisCanon(GLCanon, StatMixin):
+    _pv_batch_enabled = True
     def __init__(self, widget, text, linecount, progress, arcdivision):
         GLCanon.__init__(self, widget.colors, geometry, foam)
         StatMixin.__init__(self, s, random_toolchanger)
@@ -2062,14 +2065,7 @@ class TclCommands(nf.TclCommands):
             mf = vars.max_speed.get()
             #print o.canon.traverse[0]
 
-            g0 = sum(dist(l[1][:3], l[2][:3]) for l in o.canon.traverse)
-            g1 = (sum(dist(l[1][:3], l[2][:3]) for l in o.canon.feed) +
-                sum(dist(l[1][:3], l[2][:3]) for l in o.canon.arcfeed))
-            gt = (sum(dist(l[1][:3], l[2][:3])/min(mf, l[3]) for l in o.canon.feed) +
-                sum(dist(l[1][:3], l[2][:3])/min(mf, l[3])  for l in o.canon.arcfeed) +
-                sum(dist(l[1][:3], l[2][:3])/mf  for l in o.canon.traverse) +
-                o.canon.dwell_time
-                )
+            g0, g1, gt = pv_store.program_metrics(o.canon, mf)
 
             props['g0'] = "%f %s".replace("%f", fmt) % (from_internal_linear_unit(g0, conv), units)
             props['g1'] = "%f %s".replace("%f", fmt) % (from_internal_linear_unit(g1, conv), units)
