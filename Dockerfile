@@ -2,15 +2,14 @@ FROM debian:bookworm AS builder
 ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 DEB_BUILD_OPTIONS=parallel=2
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates python3 dpkg-dev lsb-release build-essential fakeroot dh-python debhelper devscripts && useradd -m build
 WORKDIR /home/build
-COPY --chown=build:build create-branch.sh pathview.patch ./
+COPY --chown=build:build . /home/build/linuxcnc-2.9.10-pathview/
 USER build
-RUN sh create-branch.sh
 WORKDIR /home/build/linuxcnc-2.9.10-pathview
-RUN ./debian/configure no-docs
+RUN tar --transform="s,^\.,linuxcnc-pathview," -czf /tmp/pathview-source.tar.gz . && ./debian/configure no-docs
 USER root
 RUN apt-get update && apt-get -y --no-install-recommends build-dep ./
 USER build
-RUN bash src/pathview/package.sh && mkdir ../out && cp ../linuxcnc-pathview_*.deb ../store-benchmark.json ../out/ && git archive --prefix=linuxcnc-pathview/ -o ../out/linuxcnc-pathview-source.tar.gz HEAD
+RUN bash src/pathview/package.sh && mkdir ../out && cp ../linuxcnc-pathview_*.deb ../store-benchmark.json ../out/ && cp /tmp/pathview-source.tar.gz ../out/linuxcnc-pathview-source.tar.gz
 FROM debian:bookworm AS verify
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get -y --no-install-recommends install linuxcnc-uspace
