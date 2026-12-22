@@ -1,5 +1,7 @@
 # LinuxCNC-RS
 
+[Debian 12 开发交接文档](DEBIAN-HANDOFF.md) 包含上次测试结果、链接修复复测步骤、源码入口和下一阶段任务。
+
 ## Debian 12 快速测试 Rust 运动规划器
 
 2026-12-22 更新。仿真接口已支持 XYZ 逐轴限速和限加速度、自动生成过渡圆弧、合并短直线及入队时更新前瞻。默认 LinuxCNC 仍使用 C 版 tpmod。下面的测试独立运行，不启动 LinuxCNC、不连接 Mesa、不替换已安装的程序。
