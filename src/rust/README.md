@@ -66,6 +66,8 @@ planner/compare.py 使用原版 tcq.c 以及从 tc.c、tp.c、blendmath.c、sphe
 
 ### 2026-12-22 进度和限制
 
+Debian 12 首次复测使用 rustc 1.63.0、Cargo 1.65.0 和 GCC 12.2.0。提交 `7ce3250` 的 14 项单元测试通过，运动对照程序在 GCC 链接阶段报告 `undefined reference to core::fmt`，后续对照测试尚未执行。现已将运动与规划器的 Debug 派生限制在单元测试中，并在 Linux 对照程序链接时丢弃未使用的节。请在仓库根目录运行 `git pull --ff-only && sh src/rust/test-debian12.sh` 复测，无需升级 Rust。
+
 ABI 已升至 2。请使用本次的头文件重新编译调用方。初始化后可在队列和反向历史均为空时调用 `runtime_configure`，传入 `PlannerLimits`。速度和加速度依次对应 X、Y、Z，单位为机床单位/秒和机床单位/秒²，必须为有限正数。
 
 - 默认使用段级限制。显式配置逐轴限制后，直线按方向分量限速，定半径圆弧和过渡弧按平面投影限速并为向心加速度留出余量。该模式只接受非同步 XYZ 直线和定半径平面圆弧。非相切拐角无法生成过渡圆弧时停车。不可修改的抛物线队尾会拒绝新段，调用方需检查返回码。

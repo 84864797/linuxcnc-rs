@@ -3,6 +3,7 @@ from pathlib import Path
 import os
 import re
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
@@ -240,12 +241,14 @@ def compare(work):
     subprocess.run(["rustc","--edition=2021","--crate-type=lib","--emit=obj",
                     "-Cpanic=abort","-O",str(HERE/"src/lib.rs"),"-o",str(obj)],check=True)
     flags = [os.getenv("CC","gcc"),"-O2","-ffp-contract=off","-I",str(HERE)]
+    # Discard unused Rust sections in both the direct and archive link tests.
+    link = ["-Wl,--gc-sections"] if sys.platform.startswith("linux") else []
     for folder in ("emc/tp","emc/motion","emc/nml_intf","libnml/posemath","rtapi"):
         flags += ["-I",str(SRC/folder)]
     def run(name,*sources):
         exe = work/(name+".exe")
         subprocess.run([*flags,str(HERE/"trace.c"),str(HERE/"path_trace.c"),
-                        *map(str,sources),"-lm","-o",str(exe)],check=True)
+                        *map(str,sources),*link,"-lm","-o",str(exe)],check=True)
         return subprocess.check_output([str(exe)])
     expected = run("stock",TP/"tcq.c",ref)
     actual = run("rust",HERE/"bridge.c",obj)
@@ -255,7 +258,7 @@ def compare(work):
     subprocess.run([*flags,"-c",str(HERE/"bridge.c"),"-o",str(bridge)],check=True)
     subprocess.run([os.getenv("AR","ar"),"rcs",str(archive),str(bridge),str(obj)],check=True)
     subprocess.run([*flags,str(HERE/"enqueue_test.c"),str(archive),
-                    "-lm","-o",str(integration)],check=True)
+                    *link,"-lm","-o",str(integration)],check=True)
     subprocess.run([str(integration)],check=True)
     if (expected.count(b"X ") != 80*11 or expected.count(b"N ") != 120*101
             or expected.count(b"S ") != 60*200 or expected.count(b"R ") != 24*10

@@ -11,7 +11,8 @@ extern "C" {
 
 // Port of emc/motion/simple_tp.c (jmkasunich, 2004).
 #[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug))]
 pub struct SimpleTp {
     pub pos_cmd: f64,
     pub max_vel: f64,

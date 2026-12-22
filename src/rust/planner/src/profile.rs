@@ -20,7 +20,8 @@ fn bounded(v: f64, lo: f64, hi: f64) -> f64 {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug))]
 #[repr(C)]
 pub struct Cycle {
     pub period: f64,

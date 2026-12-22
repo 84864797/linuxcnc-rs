@@ -2,7 +2,8 @@
 // Port of emc/kinematics/cubic.c, derived from Fred Proctor and Will Shackleford.
 // Preserve cubic.h layout, including C int flags and optional outputs.
 #[repr(C)]
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy)]
+#[cfg_attr(test, derive(Debug))]
 pub struct Coeff {
     pub a: f64,
     pub b: f64,
@@ -11,7 +12,8 @@ pub struct Coeff {
 }
 
 #[repr(C)]
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy)]
+#[cfg_attr(test, derive(Debug))]
 pub struct Cubic {
     configured: i32,
     segment: f64,

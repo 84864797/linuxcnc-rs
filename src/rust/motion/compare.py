@@ -2,11 +2,14 @@
 from pathlib import Path
 import os
 import subprocess
+import sys
 import tempfile
 
 here = Path(__file__).resolve().parent
 src = here.parents[1]
 cc = os.environ.get("CC", "gcc")
+# Debian rustc 1.63 emits unused sections into standalone no_std objects.
+link = ["-Wl,--gc-sections"] if sys.platform.startswith("linux") else []
 with tempfile.TemporaryDirectory() as td:
     work = Path(td)
     # The two kernels use only sqrt/fabs from RTAPI, no hardware functions.
@@ -19,7 +22,7 @@ with tempfile.TemporaryDirectory() as td:
                     "-Cpanic=abort","-O",str(here/"src/lib.rs"),"-o",str(obj)],check=True)
     def run(name, *files):
         exe = work/(name+".exe")
-        subprocess.run([*cmd,*map(str, files),"-lm","-o",str(exe)],check=True)
+        subprocess.run([*cmd,*map(str, files),*link,"-lm","-o",str(exe)],check=True)
         return subprocess.check_output([str(exe)])
     expected = run("stock", src/"emc/motion/simple_tp.c",src/"emc/kinematics/cubic.c")
     actual = run("rust",obj)

@@ -42,7 +42,8 @@ pub unsafe extern "C" fn planner_tolerance(
 }
 
 #[repr(C)]
-#[derive(Default, Debug)]
+#[derive(Default)]
+#[cfg_attr(test, derive(Debug))]
 pub struct Blend {
     pub tolerance: f64,
     pub l1: f64,

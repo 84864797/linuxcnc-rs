@@ -21,7 +21,8 @@ pub struct Junction {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug))]
 pub struct Trim {
     pub center: Point,
     /// Distance for lines, angle in radians for circles.
