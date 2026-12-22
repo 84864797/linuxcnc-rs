@@ -7,6 +7,47 @@ use core::ptr::{self, null_mut};
 const HISTORY: i32 = 200;
 const MARGIN: i32 = HISTORY + 20;
 
+/// Publish a prepared tail replacement and up to two additions under the
+/// caller's exclusive queue ownership. Never overwrite reverse history.
+/// # Safety
+/// The queue and all non-null records must be valid and disjoint, with
+/// width equal to the C trajectory record size.
+#[no_mangle]
+pub unsafe extern "C" fn planner_publish(
+    q: &mut Queue,
+    tail: *const u8,
+    arc: *const u8,
+    next: *const u8,
+    width: usize,
+) -> i32 {
+    let count = if arc.is_null() { 1 } else { 2 };
+    if !q.valid()
+        || next.is_null()
+        || width == 0
+        || q.full != 0
+        || q.len < 0
+        || q.history < 0
+        || q.len > q.size - count
+        || q.history > q.size - count - q.len
+        || !(0..q.size).contains(&q.end)
+        || (!tail.is_null() && q.len == 0)
+    {
+        return -1;
+    }
+    if !tail.is_null() {
+        ptr::copy_nonoverlapping(tail, q.slot(q.previous(q.end), width), width);
+    }
+    if !arc.is_null() {
+        ptr::copy_nonoverlapping(arc, q.slot(q.end, width), width);
+        q.end = q.advance(q.end, 1);
+    }
+    ptr::copy_nonoverlapping(next, q.slot(q.end, width), width);
+    q.end = q.advance(q.end, 1);
+    q.len += count;
+    q.full = (q.end == q.start) as i32;
+    0
+}
+
 #[repr(C)]
 pub struct Queue {
     data: *mut u8,

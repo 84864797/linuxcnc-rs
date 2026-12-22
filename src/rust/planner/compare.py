@@ -117,6 +117,10 @@ void sync_tick(TP_STRUCT *tp,double feedback,double measured,int dir,double *spe
     yield from functions(SRC/"libnml/posemath/_posemath.c", ["pmCartCartCross","pmCartCartAddEq"])
     yield from functions("spherical_arc.c",["arcInitFromPoints","arcLength","arcTangent"])
     yield from functions("blendmath.c",["blendFindPoints3","arcFromBlendPoints3"])
+    yield from functions(SRC/"libnml/posemath/_posemath.c", ["pmCartNegEq","pmCartCartSubEq"])
+    yield from functions(SRC/"libnml/posemath/_posemath.c", ["pmCartLineStretch","pmCircleStretch"])
+    yield from functions("blendmath.c",["negate","quadraticFormula","findTrimAngle",
+        "blendLineArcPostProcess","blendArcLinePostProcess","blendArcArcPostProcess"])
     yield from functions("tp.c",["tpIsMoving","tpSetRunDir"])
     yield """
 int runtime_direction(TP_STRUCT *tp,Runtime *r,int dir) {
@@ -245,11 +249,20 @@ def compare(work):
         return subprocess.check_output([str(exe)])
     expected = run("stock",TP/"tcq.c",ref)
     actual = run("rust",HERE/"bridge.c",obj)
+    integration=work/"enqueue.exe"
+    bridge=work/"bridge.o"
+    archive=work/"liblinuxcnc_planner_sim.a"
+    subprocess.run([*flags,"-c",str(HERE/"bridge.c"),"-o",str(bridge)],check=True)
+    subprocess.run([os.getenv("AR","ar"),"rcs",str(archive),str(bridge),str(obj)],check=True)
+    subprocess.run([*flags,str(HERE/"enqueue_test.c"),str(archive),
+                    "-lm","-o",str(integration)],check=True)
+    subprocess.run([str(integration)],check=True)
     if (expected.count(b"X ") != 80*11 or expected.count(b"N ") != 120*101
             or expected.count(b"S ") != 60*200 or expected.count(b"R ") != 24*10
             or expected.count(b"M ") < 72 or expected.count(b"C ") < 56
             or expected.count(b"F ") != 540 or expected.count(b"V ") < 16
-            or expected.count(b"J ") < 12
+            or expected.count(b"J ") < 12 or expected.count(b"H ") != 3*2400
+            or expected.count(b"Z ") != 2048
             or expected.count(b"D ") != 208 or expected.count(b"A ") != 104):
         raise SystemExit("Incomplete planner trace")
     if b"BAD SEGMENT COPY" in expected or b"BAD SEGMENT COPY" in actual:
@@ -268,10 +281,18 @@ def compare(work):
           "spindle samples and",expected.count(b"R "),"rigid tap samples matched")
     print(expected.count(b"C "), "tpRunCycle calls,", expected.count(b"D "),
           "digital writes and",expected.count(b"A "),"analog writes matched")
+    print(expected.count(b"H "), "junctions and",expected.count(b"Z "),"resize pairs matched")
     print(expected.count(b"F "), "fillets,",expected.count(b"J "), "fillet cycles and",
           expected.count(b"V "), "direction-change cycles matched")
 
 
 if __name__ == "__main__":
+    import argparse
+    import shutil
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive",type=Path,help="Save the tested simulation archive")
+    args=parser.parse_args()
     with tempfile.TemporaryDirectory() as td:
         compare(Path(td))
+        if args.archive:
+            shutil.copyfile(Path(td)/"liblinuxcnc_planner_sim.a",args.archive)

@@ -518,7 +518,59 @@ static void reverse_trace(int k) {
     assert(0 && "direction change stalled");
 }
 
+static void trim_trace(int kind) {
+    int accepted=0;
+    for(int k=0;k<2400;k++) {
+        double turn=.18+(k%75)*.033, tilt=(k/75)*.27;
+        double c=cos(turn),s=sin(turn),y=cos(tilt),z=sin(tilt);
+        double r1=1.+(k%11)*.2,r2=2.+(k%13)*.15;
+        BlendParameters p={.R_plan=.01+.002*(k%17),.convex1=k%2,.convex2=(k/2)%2,
+                           .tolerance=k%5==0 ? 1e-6 : .45};
+        double a=p.convex1?r1:-r1,b=p.convex2?r2:-r2;
+        BlendGeom3 g={.P={1.,-2.,3.},.u1={1.,0.,0.},.u2={c,s*y,s*z},
+            .normal={c-1.,s*y,s*z},.binormal={0.,-z,y},.radius1=r1,.radius2=r2,
+            .center1={1.,-2.+a*y,3.+a*z},.center2={1.-s*b,-2.+c*y*b,3.+c*z*b}};
+        BlendPoints3 out={0},in={0};
+        PmCartLine line={0};
+        PmCircle first={0},second={0};
+        int rc=kind==0?blendLineArcPostProcess(&out,&in,&p,&g,&line,&second):
+               kind==1?blendArcLinePostProcess(&out,&in,&p,&g,&first,&line):
+                       blendArcArcPostProcess(&out,&in,&p,&g,&first,&second);
+        printf("H %d %d %d",kind,k,rc);
+        if(!rc) {
+            accepted++;
+            assert(isfinite(out.trim1) && isfinite(out.trim2));
+            assert(out.trim1>=0. && out.trim2>=0.);
+            point(out.arc_center); bits(out.trim1); bits(out.trim2);
+        }
+        putchar('\n');
+    }
+    assert(accepted>0 && accepted<2400);
+}
+
+static void resize_trace(void) {
+    for(int k=0;k<2048;k++) {
+        int keep=k%2;
+        double len=k%17==0 ? 0. : .1+.003*(k%300);
+        PmCartLine l={.start={1.,2.,3.},.end={1.,3.2,4.6},.uVec={0.,.6,.8},
+                      .tmag=2.,.tmag_zero=k%23==0};
+        PmCircle c={.center={2.,-1.,.5},.normal={0.,0.,1.},.rTan={3.,0.,0.},
+            .rPerp={0.,3.,0.},.rHelix={0.,0.,k%19==0?.1:0.},.radius=3.,
+            .angle=1.8,.spiral=(k%9-4)*.07};
+        int line=pmCartLineStretch(&l,len,keep);
+        int circle=pmCircleStretch(&c,len,keep);
+        assert((line!=0)==(k%17==0 || k%23==0));
+        assert((circle!=0)==(k%17==0 || k%19==0));
+        printf("Z %d %d %d",k,line,circle);
+        point(l.start);point(l.end);bits(l.tmag);
+        point(c.rTan);point(c.rPerp);bits(c.radius);bits(c.angle);bits(c.spiral);
+        putchar('\n');
+    }
+}
+
 void path_trace(void) {
+    resize_trace();
+    for(int kind=0;kind<3;kind++) trim_trace(kind);
     lookahead();
     geometry();
     for(int k=0;k<80;k++) continuous(k);

@@ -1,5 +1,21 @@
 # LinuxCNC-RS
 
+## Debian 12 快速测试 Rust 运动规划器
+
+2026-12-22 更新。仿真接口已支持 XYZ 逐轴限速和限加速度、自动生成过渡圆弧、合并短直线及入队时更新前瞻。默认 LinuxCNC 仍使用 C 版 tpmod。下面的测试独立运行，不启动 LinuxCNC、不连接 Mesa、不替换已安装的程序。
+
+首次下载请在 Debian 12 终端执行以下命令。只需用 sudo 安装编译依赖。
+
+```sh
+sudo apt update
+sudo apt install -y git build-essential python3 rustc cargo
+git clone --depth 1 https://github.com/84864797/linuxcnc-rs.git
+cd linuxcnc-rs
+sh src/rust/test-debian12.sh
+```
+
+已有仓库时，在仓库根目录执行 `git pull --ff-only && sh src/rust/test-debian12.sh`。最后出现 `PASS - offline motion and planner tests` 表示本轮全部通过。失败时保留终端开头的提交号、工具版本和首次报错。详见[进度与验证范围](src/rust/README.md)。
+
 项目目标是逐步将 LinuxCNC 全栈迁移到 Rust，兼容原有 INI、HAL 和预览界面。[迁移计划与验证方法](src/rust/README.md)列出了控制核心、解释器、驱动和 UI 的进度。当前默认运动控制仍由原版 C 模块执行。
 
 基于 [LinuxCNC v2.9.10](https://github.com/LinuxCNC/linuxcnc/tree/v2.9.10) 的独立开发版，源码基线为 `86cdca76fa2a36274c432caa21952b23c267989a`。此仓库直接包含 LinuxCNC 源码及 PathView 改动。上游自动化工作流保存在 `.github/upstream-workflows/` 下以避免自动执行。

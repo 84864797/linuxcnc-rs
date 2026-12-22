@@ -1,9 +1,43 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Offline C adapter. TC_STRUCT remains opaque to Rust.
+// Single-owner C adapter. TC_STRUCT remains opaque to Rust.
+#include <math.h>
 #include <stddef.h>
 #include "tp_types.h"
 #include "blendmath.h"
 #include "runtime.h"
+
+typedef struct {
+    PmCartesian point,binormal,normal,first,second,center1,center2;
+    double radius1,radius2,radius,tolerance;
+    int convex1,convex2;
+} Junction;
+typedef struct {PmCartesian center; double first,second;} Trim;
+extern int planner_trim(const Junction *,int,Trim *);
+
+static int trim_pair(BlendPoints3 *out,const BlendParameters *p,const BlendGeom3 *g,int kind) {
+    Junction j={g->P,g->binormal,g->normal,g->u1,g->u2,g->center1,g->center2,
+                g->radius1,g->radius2,p->R_plan,p->tolerance,p->convex1,p->convex2};
+    Trim t;
+    int result=planner_trim(&j,kind,&t);
+    if(!result) {
+        out->arc_center=t.center;
+        out->trim1=t.first;
+        out->trim2=t.second;
+    }
+    return result;
+}
+int blendLineArcPostProcess(BlendPoints3 *out,const BlendPoints3 *in,BlendParameters *p,
+        const BlendGeom3 *g,const PmCartLine *line,const PmCircle *arc) {
+    return trim_pair(out,p,g,0);
+}
+int blendArcLinePostProcess(BlendPoints3 *out,const BlendPoints3 *in,BlendParameters *p,
+        const BlendGeom3 *g,const PmCircle *arc,const PmCartLine *line) {
+    return trim_pair(out,p,g,1);
+}
+int blendArcArcPostProcess(BlendPoints3 *out,const BlendPoints3 *in,BlendParameters *p,
+        const BlendGeom3 *g,const PmCircle *a,const PmCircle *b) {
+    return trim_pair(out,p,g,2);
+}
 
 extern int planner_pose(int, int, double, double, const void *, EmcPose *);
 int tcGetPosReal(const TC_STRUCT *tc, int which, EmcPose *out) {
@@ -103,16 +137,16 @@ typedef struct {
 extern void planner_optimize(Segment *,size_t,double,double,double,int);
 extern int planner_tick(Segment *,size_t,double,Feed);
 
-static void window(TP_STRUCT *tp, Segment *s, int n, int stepping, int stride) {
-    for (int i=0;i<n;i++) {
-        TC_STRUCT *t=tcqItem(&tp->queue,stride*i);
+static Segment snapshot(TP_STRUCT *tp, TC_STRUCT *t, int stepping) {
         int rotary=t->motion_type==TC_LINEAR && t->coords.line.xyz.tmag_zero &&
                    t->coords.line.uvw.tmag_zero;
-        s[i]=(Segment){cycle_input(tp,t,NULL,stepping),t->maxvel,t->reqvel,
+        return (Segment){cycle_input(tp,t,NULL,stepping),t->maxvel,t->reqvel,
             t->kink_vel,t->term_vel,t->finalized,t->atspeed,t->synchronized,rotary,
             t->is_blending,t->optimization_state,t->active_depth,t->splitting,t->remove,
             t->tolerance,t->blend_vel,0.};
-    }
+}
+static void window(TP_STRUCT *tp, Segment *s, int n, int stepping, int stride) {
+    for (int i=0;i<n;i++) s[i]=snapshot(tp,tcqItem(&tp->queue,stride*i),stepping);
 }
 
 extern void planner_sync(Spindle *,Segment *,Segment *,PmRigidTap *);
@@ -171,15 +205,228 @@ static void copy_result(TC_STRUCT *t,const Segment *s) {
 }
 
 extern int planner_cycle(Runtime *,Segment *,Meta *,size_t);
+extern int planner_check_layout(uint32_t,size_t,size_t,size_t,size_t,size_t,size_t);
+extern int planner_publish(TC_QUEUE_STRUCT *,const TC_STRUCT *,const TC_STRUCT *,const TC_STRUCT *,size_t);
+typedef struct { SphericalArc arc; double speed,acceleration; } Choice;
+extern int planner_join(Segment *,Segment *,void *,void *,Feed,double,const PlannerLimits *,Choice *);
+extern int planner_limit(Segment *,const void *,const PlannerLimits *);
+typedef struct { int peaks,gap; } Lookahead;
+extern int planner_optimize_pair(Lookahead *,Segment *,Segment *,double,double,double,int);
+
+int runtime_configure(TP_STRUCT *tp,Runtime *r,const PlannerLimits *p) {
+    if(!tp || !r || !p || !tp->queue.queue || tp->queue._len || tp->queue._rlen ||
+       p->depth<1 || p->depth>256 || p->gap_cycles<0) return TP_ERR_RANGE;
+    for(int i=0;i<3;i++)
+        if(!isfinite(p->velocity[i]) || p->velocity[i]<=0. ||
+           !isfinite(p->acceleration[i]) || p->acceleration[i]<=0.) return TP_ERR_RANGE;
+    r->limits=*p;
+    return 0;
+}
+
+// Walk only unpublished-to-execution pairs, including across a ring wrap.
+static void replan(TP_STRUCT *tp,const Runtime *r) {
+    Lookahead state={0};
+    int n=tcqLen(&tp->queue);
+    for(int x=1;x<n && x<=r->limits.depth;x++) {
+        TC_STRUCT *a=tcqItem(&tp->queue,n-x-1), *b=tcqItem(&tp->queue,n-x);
+        if(!a || !b || a->active || b->active || a->progress || b->progress ||
+           a->remove || b->remove || a->splitting || b->splitting ||
+           a->blending_next || b->blending_next || a->synchronized || b->synchronized) break;
+        Segment u=snapshot(tp,a,0),v=snapshot(tp,b,0);
+        int more=planner_optimize_pair(&state,&u,&v,tp->cycleTime,r->feed.maximum,tp->vLimit,x);
+        a->finalvel=u.c.final_velocity;
+        a->optimization_state=u.peak;
+        b->finalvel=v.c.final_velocity;
+        b->maxvel=v.maximum;
+        b->active_depth=v.depth;
+        if(!more) break;
+    }
+}
+
+static void ignore_digital(int channel,int value) {(void)channel;(void)value;}
+static void ignore_analog(int channel,double value) {(void)channel;(void)value;}
+
+int runtime_init(TP_STRUCT *tp,Runtime *r,size_t bytes,unsigned version) {
+    if(!tp || !r || bytes!=sizeof(*r) || !tp->queue.queue || tp->queue.size<=0 ||
+       tp->queue._len || tp->queue._rlen || !isfinite(tp->cycleTime) || tp->cycleTime<=0. ||
+       !isfinite(tp->vLimit) || tp->vLimit<=0.) return TP_ERR_RANGE;
+    if(planner_check_layout(version,bytes,sizeof(Meta),sizeof(Segment),sizeof(syncdio_t),
+                            sizeof(SphericalArc),sizeof(TC_QUEUE_STRUCT))) return TP_ERR_FAIL;
+    *r=(Runtime){.feed={1.,1.,tp->vLimit,0,0},.frequency=10.,.digital=ignore_digital,
+        .analog=ignore_analog,.waiting_speed=INT_MIN,.waiting_index=INT_MIN,.done=1,
+        .position=tp->currentPos,.unlock_request=-1,.limits={.depth=50,.gap_cycles=4}};
+    tp->spindle.waiting_for_index=tp->spindle.waiting_for_atspeed=INT_MIN;
+    tp->goalPos=tp->currentPos;
+    tp->done=1;
+    return 0;
+}
+
+static int xyz_only(const TC_STRUCT *t) {
+    if(t->motion_type==TC_LINEAR)
+        return !t->coords.line.abc.tmag && !t->coords.line.uvw.tmag;
+    return t->motion_type==TC_CIRCULAR && !t->coords.circle.abc.tmag &&
+        !t->coords.circle.uvw.tmag && !t->coords.circle.xyz.spiral &&
+        !t->coords.circle.xyz.rHelix.x && !t->coords.circle.xyz.rHelix.y &&
+        !t->coords.circle.xyz.rHelix.z;
+}
+
+static int connected(const EmcPose *a,const EmcPose *b) {
+    double d[]={a->tran.x-b->tran.x,a->tran.y-b->tran.y,a->tran.z-b->tran.z,
+        a->a-b->a,a->b-b->b,a->c-b->c,a->u-b->u,a->v-b->v,a->w-b->w};
+    for(unsigned i=0;i<9;i++) if(!(fabs(d[i])<=1e-9)) return 0;
+    return 1;
+}
+
+int runtime_enqueue(TP_STRUCT *tp,Runtime *r,const TC_STRUCT *input,int *mode) {
+    if(!tp || !r || !input || !mode || !tp->queue.queue || tp->aborting || tp->reverse_run ||
+       tp->nextId==INT_MAX || input->active || input->progress!=0. ||
+       !isfinite(r->feed.maximum) || r->feed.maximum<=0. ||
+       (input->motion_type!=TC_LINEAR && input->motion_type!=TC_CIRCULAR) ||
+       !isfinite(input->target) || input->target<=0. || !isfinite(input->maxvel) ||
+       input->maxvel<=0. || !isfinite(input->maxaccel) || input->maxaccel<=0. ||
+       !isfinite(input->reqvel) || input->reqvel<=0. || !isfinite(input->tolerance) ||
+       input->tolerance<0. || !isfinite(tp->cycleTime) || tp->cycleTime<=0. ||
+       (input->synchronized && !(input->uu_per_rev>0.))) return TP_ERR_RANGE;
+    TC_STRUCT next=*input,prev,arc={0};
+    TC_STRUCT *last=tcqLast(&tp->queue);
+    next.id=tp->nextId;
+    next.cycle_time=tp->cycleTime;
+    EmcPose start,goal;
+    if(tcGetPosReal(&next,TC_GET_STARTPOINT,&start) || !connected(&start,&tp->goalPos) ||
+       tcGetPosReal(&next,TC_GET_ENDPOINT,&goal) || !connected(&goal,&goal)) return TP_ERR_GEOM;
+    if(r->limits.velocity[0]>0.) {
+        Segment s=snapshot(tp,&next,0);
+        if(!xyz_only(&next) || next.synchronized || planner_limit(&s,&next.coords,&r->limits))
+            return TP_ERR_GEOM;
+        next.maxvel=s.maximum;
+        next.maxaccel=s.c.max_accel;
+    }
+    int selected=NO_BLEND,consume=0;
+    int edit=last && !last->active && !last->progress && !last->finalized &&
+             !last->splitting && !last->remove && !last->blending_next;
+    // An immutable tail must not start an unchecked overlapping junction.
+    if(r->limits.velocity[0]>0. && last && !edit &&
+       last->term_cond==TC_TERM_COND_PARABOLIC) return TP_ERR_FAIL;
+    if(edit) {
+        prev=*last;
+        if(prev.term_cond==TC_TERM_COND_PARABOLIC) {
+            Choice result={0};
+            Segment a=snapshot(tp,&prev,0),b=snapshot(tp,&next,0);
+            if(!next.finalized && !prev.synchronized && !next.synchronized &&
+               prev.indexer_jnum==-1 && next.indexer_jnum==-1 && !next.atspeed &&
+               !next.syncdio.anychanged && xyz_only(&prev) && xyz_only(&next) &&
+               (prev.canon_motion_type==1)==(next.canon_motion_type==1)) {
+                Feed feed={r->feed.maximum,r->feed.maximum,tp->vLimit,0,0};
+                selected=planner_join(&a,&b,&prev.coords,&next.coords,feed,tp->cycleTime,&r->limits,&result);
+            }
+            if(selected==NO_BLEND) {
+                prev=*last; next.coords=input->coords;
+                prev.term_cond=TC_TERM_COND_STOP;
+                prev.finalvel=0.;
+            } else if(selected==ARC_BLEND || selected==TANGENT_SEGMENTS_BLEND) {
+                prev.term_cond=TC_TERM_COND_TANGENT;
+                prev.finalvel=result.speed;
+                prev.kink_vel=result.speed;
+                if(selected==ARC_BLEND) {
+                    prev.target=a.c.length;
+                    next.target=b.c.length;
+                    arc.id=next.id;
+                    arc.canon_motion_type=prev.canon_motion_type;
+                    arc.tag=prev.tag;
+                    arc.enables=prev.enables;
+                    arc.motion_type=TC_SPHERICAL;
+                    arc.coords.arc.xyz=result.arc;
+                    EmcPose end;
+                    if(tcGetPosReal(&prev,TC_GET_ENDPOINT,&end)) return TP_ERR_GEOM;
+                    arc.coords.arc.abc=(PmCartesian){end.a,end.b,end.c};
+                    arc.coords.arc.uvw=(PmCartesian){end.u,end.v,end.w};
+                    arc.target=arc.nominal_length=result.arc.angle*result.arc.radius;
+                    arc.reqvel=arc.target_vel=fmin(result.speed,fmin(prev.reqvel,next.reqvel));
+                    arc.finalvel=arc.maxvel=result.speed;
+                    arc.maxaccel=result.acceleration;
+                    arc.acc_ratio_tan=.5;
+                    arc.cycle_time=tp->cycleTime;
+                    arc.kink_vel=-1.;
+                    arc.indexer_jnum=-1;
+                    arc.term_cond=TC_TERM_COND_TANGENT;
+                    arc.finalized=1;
+                    double lead;
+                    consume=planner_consume(prev.motion_type==TC_LINEAR,prev.syncdio.anychanged,
+                        prev.blend_prev,prev.atspeed,prev.target,0.,result.speed,tp->cycleTime,
+                        r->limits.gap_cycles,&lead);
+                    if(consume) {
+                        arc.coords.arc.xyz.line_length=lead;
+                        arc.target=arc.nominal_length=arc.target+lead;
+                        arc.id=prev.id;
+                    }
+                }
+            }
+            next.blend_prev=selected==PARABOLIC_BLEND;
+        }
+        prev.finalized=1;
+    }
+    if(planner_publish(&tp->queue,consume?&arc:edit?&prev:NULL,selected==ARC_BLEND&&!consume?&arc:NULL,
+                       &next,sizeof(next))) return TP_ERR_FAIL;
+    replan(tp,r);
+    tp->nextId++;
+    tp->goalPos=goal;
+    tp->depth=tcqLen(&tp->queue);
+    tp->done=r->done=0;
+    *mode=selected;
+    return TP_ERR_OK;
+}
 extern int planner_set_direction(int *,int,double,int,int);
 int runtime_direction(TP_STRUCT *tp,Runtime *r,int dir) {
+    if(!tp || !r || !isfinite(r->velocity)) return TP_ERR_RANGE;
     int reverse=tp->reverse_run;
     int rc=planner_set_direction(&reverse,dir,r->velocity,tp->spindle.waiting_for_index,
                                  tp->spindle.waiting_for_atspeed);
     tp->reverse_run=reverse;
     return rc;
 }
+int runtime_command(TP_STRUCT *tp,enum PlannerCommand cmd) {
+    if(!tp) return TP_ERR_MISSING_INPUT;
+    switch(cmd) {
+        case PLANNER_PAUSE: tp->pausing=1; break;
+        case PLANNER_RESUME:
+            if(tp->aborting) return TP_ERR_FAIL;
+            tp->pausing=0;
+            break;
+        case PLANNER_ABORT:
+            tp->aborting=tp->pausing=1;
+            tp->syncdio=(syncdio_t){0};
+            break;
+        default: return TP_ERR_RANGE;
+    }
+    return TP_ERR_OK;
+}
+
+int runtime_cycle(TP_STRUCT *tp,Runtime *r,long period_ns,PlannerStatus *out) {
+    if(!tp || !r || !out || period_ns<=0 || fabs(tp->cycleTime*1e9-period_ns)>.5 ||
+       !isfinite(tp->vLimit) || tp->vLimit<0. || !isfinite(r->frequency) ||
+       !isfinite(r->spindle.feedback) || !isfinite(r->spindle.measured) ||
+       !isfinite(r->spindle.speed)) return TP_ERR_RANGE;
+    TC_STRUCT *current=tcqItem(&tp->queue,0);
+    if(current && current->synchronized &&
+       (tp->spindle.spindle_num<0 || tp->spindle.spindle_num>=r->spindle_count ||
+        !(current->uu_per_rev>0.) || !isfinite(current->uu_per_rev))) return TP_ERR_RANGE;
+    int rc=runtime_tick(tp,r);
+    if(rc<0) return rc;
+    tp->depth=tcqLen(&tp->queue);
+    *out=(PlannerStatus){tp->currentPos,r->dtg,r->velocity,r->requested,r->remaining,
+        tp->execId,tp->motionType,tp->depth,tp->activeDepth,tp->done,tp->pausing,
+        tp->aborting,r->waiting_speed,r->waiting_index,r->index_enable,r->synced,
+        r->unlock_request};
+    return rc;
+}
+
 int runtime_tick(TP_STRUCT *tp,Runtime *r) {
+    if(!tp || !r || !r->digital || !r->analog || !tp->queue.queue ||
+       !isfinite(tp->cycleTime) || tp->cycleTime<=0 || !isfinite(r->feed.scale) ||
+       r->feed.scale<0 || !isfinite(r->feed.maximum) || r->feed.maximum<0 ||
+       (unsigned)r->spindle_count>EMCMOT_MAX_SPINDLES ||
+       (unsigned)r->digital_count>EMCMOT_MAX_DIO || (unsigned)r->analog_count>EMCMOT_MAX_AIO)
+        return TP_ERR_RANGE;
     Segment s[3];
     Meta m[3];
     TC_STRUCT *t[3];
@@ -206,6 +453,7 @@ int runtime_tick(TP_STRUCT *tp,Runtime *r) {
         r->spindle.sync_accel=t[0]->sync_accel;
     }
     int rc=planner_cycle(r,s,m,n);
+    if(rc<0) return rc;
     if(n) {
         t[0]->sync_accel=r->spindle.sync_accel;
         if(r->tag_changed) tp->execTag=t[0]->tag;
@@ -230,8 +478,9 @@ int runtime_tick(TP_STRUCT *tp,Runtime *r) {
         tp->goalPos=tp->currentPos;
         tp->depth=0;
         if(rc==TP_ERR_STOPPED) tp->synchronized=tp->reverse_run=0;
-    } else if(r->queue_action==1) tcqPop(&tp->queue);
-    else if(r->queue_action==-1) tcqBackStep(&tp->queue);
+    } else if(r->queue_action==1) {
+        if(tcqPop(&tp->queue)) return TP_ERR_FAIL;
+    } else if(r->queue_action==-1 && tcqBackStep(&tp->queue)) return TP_ERR_REVERSE_EMPTY;
     return rc;
 }
 

@@ -27,6 +27,31 @@ pub extern "C" fn planner_set_direction(
 }
 type Pose = [[f64; 3]; 3];
 
+#[no_mangle]
+pub extern "C" fn planner_check_layout(
+    version: u32,
+    r: usize,
+    m: usize,
+    s: usize,
+    io: usize,
+    arc: usize,
+    queue: usize,
+) -> i32 {
+    use core::mem::size_of;
+    if version == 2
+        && r == size_of::<Runtime>()
+        && m == size_of::<Meta>()
+        && s == size_of::<Segment>()
+        && io == size_of::<Io>()
+        && arc == size_of::<crate::geometry::Arc>()
+        && queue == size_of::<crate::queue::Queue>()
+    {
+        0
+    } else {
+        -1
+    }
+}
+
 #[repr(C)]
 struct Io {
     pending: i8,
@@ -72,6 +97,7 @@ pub struct Runtime {
     analog_count: i32,
     digital: extern "C" fn(i32, i32),
     analog: extern "C" fn(i32, f64),
+    limits: crate::geometry::junction::Limits,
 }
 
 impl Runtime {

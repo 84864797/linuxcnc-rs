@@ -7,6 +7,8 @@ extern "C" {
     fn cos(x: f64) -> f64;
     fn acos(x: f64) -> f64;
 }
+pub mod trim;
+pub mod junction;
 type Point = [f64; 3];
 fn root(x: f64) -> f64 {
     if x > 0. {

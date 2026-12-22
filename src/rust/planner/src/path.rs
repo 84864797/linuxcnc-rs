@@ -77,7 +77,7 @@ impl Segment {
         };
         root(self.c.limit() * len).min(self.speed(feed))
     }
-    fn overlap(&mut self, next: &mut Self, period: f64, feed: Feed) {
+    pub(crate) fn blend_limits(&mut self, next: &mut Self, feed: Feed) {
         let a = self.c.limit();
         let b = next.c.limit();
         let u = self.reachable(feed);
@@ -95,6 +95,9 @@ impl Segment {
                 next.blend_speed = next.blend_speed.min(cap);
             }
         }
+    }
+    fn overlap(&mut self, next: &mut Self, period: f64, feed: Feed) {
+        self.blend_limits(next, feed);
         let c = &mut self.c;
         if c.final_decel != 0 && c.velocity < self.blend_speed && c.motion != 3 {
             c.blending = 1;
@@ -236,9 +239,65 @@ pub fn tick(path: &mut [Segment], period: f64, feed: Feed) -> bool {
     current.remove != 0
 }
 
+#[derive(Default)]
+#[repr(C)]
+pub struct Lookahead {
+    peaks: i32,
+    gap: i32,
+}
+
+#[no_mangle]
+pub extern "C" fn planner_optimize_pair(
+    state: &mut Lookahead,
+    prev: &mut Segment,
+    current: &mut Segment,
+    period: f64,
+    scale: f64,
+    limit: f64,
+    x: i32,
+) -> i32 {
+    if prev.c.termination != TANGENT {
+        if state.gap != 0 {
+            return 0;
+        }
+        state.gap = 1;
+        return 1;
+    }
+    if prev.c.progress / prev.c.length >= 0.25 || prev.splitting != 0 || prev.c.blending != 0 {
+        return 0;
+    }
+    if current.at_speed != 0 {
+        current.c.final_velocity = 0.;
+    }
+    let cap = if prev.kink_speed >= 0. {
+        prev.maximum.min(prev.kink_speed)
+    } else {
+        prev.maximum
+    };
+    let a = current.c.limit();
+    if current.finalized == 0 {
+        prev.c.final_velocity =
+            cap.min(root(a * current.c.length).min(current.max_target(scale, limit)));
+        current.c.final_velocity = 0.;
+    } else {
+        let exit = current.c.final_velocity;
+        let reachable = root(exit * exit + 2. * a * current.c.length);
+        let bound = cap.min(current.maximum);
+        if reachable >= bound {
+            prev.peak = 1;
+        }
+        prev.c.final_velocity = reachable.min(bound);
+        current.maximum = current.maximum.min(current.c.length / (period * 1.02));
+    }
+    current.depth = x - 2 - state.peaks;
+    if current.peak == 1 {
+        state.peaks += 1;
+    }
+    (state.peaks <= 4) as i32
+}
+
 pub fn optimize(path: &mut [Segment], period: f64, scale: f64, limit: f64, depth: i32) {
-    let mut peaks = 0;
-    let mut gap = false;
+    let mut state = Lookahead::default();
     let mut tail = path;
     for x in 1..=depth.saturating_add(1) {
         let (current, earlier) = match tail.split_last_mut() {
@@ -250,44 +309,7 @@ pub fn optimize(path: &mut [Segment], period: f64, scale: f64, limit: f64, depth
             Some(v) => v,
             None => break,
         };
-        if prev.c.termination != TANGENT {
-            if gap {
-                break;
-            }
-            gap = true;
-            continue;
-        }
-        if prev.c.progress / prev.c.length >= 0.25 || prev.splitting != 0 || prev.c.blending != 0 {
-            break;
-        }
-        if current.at_speed != 0 {
-            current.c.final_velocity = 0.;
-        }
-        let cap = if prev.kink_speed >= 0. {
-            prev.maximum.min(prev.kink_speed)
-        } else {
-            prev.maximum
-        };
-        let a = current.c.limit();
-        if current.finalized == 0 {
-            prev.c.final_velocity =
-                cap.min(root(a * current.c.length).min(current.max_target(scale, limit)));
-            current.c.final_velocity = 0.;
-        } else {
-            let exit = current.c.final_velocity;
-            let reachable = root(exit * exit + 2. * a * current.c.length);
-            let bound = cap.min(current.maximum);
-            if reachable >= bound {
-                prev.peak = 1;
-            }
-            prev.c.final_velocity = reachable.min(bound);
-            current.maximum = current.maximum.min(current.c.length / (period * 1.02));
-        }
-        current.depth = x - 2 - peaks;
-        if current.peak == 1 {
-            peaks += 1;
-        }
-        if peaks > 4 {
+        if planner_optimize_pair(&mut state, prev, current, period, scale, limit, x) == 0 {
             break;
         }
     }
