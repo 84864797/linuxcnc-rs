@@ -15,7 +15,7 @@ static emcmot_struct_t *motion;
 static emcmot_status_t state;
 static int sequence;
 
-static void sample(void) {
+static void snapshot(void) {
     const volatile emcmot_status_t *s = &motion->status;
     for (;;) {
         usleep(250);
@@ -26,6 +26,10 @@ static void sample(void) {
         atomic_thread_fence(memory_order_acquire);
         if (head == state.head && head == state.tail && head == s->head) break;
     }
+}
+
+static void sample(void) {
+    snapshot();
     if (state.motionFlag & EMCMOT_MOTION_ERROR_BIT) {
         fprintf(stderr, "Motion error at command %d, status %d\n",
                 state.commandEcho, state.commandStatus);
@@ -33,13 +37,18 @@ static void sample(void) {
     }
 }
 
-static void send_command(emcmot_command_t cmd) {
+static void send_with_status(emcmot_command_t cmd, cmd_status_t expected) {
     cmd.commandNum = ++sequence;
     rtapi_mutex_get(&motion->command_mutex);
     motion->command = cmd;
     rtapi_mutex_give(&motion->command_mutex);
-    do sample(); while (state.commandNumEcho != sequence);
-    assert(state.commandEcho == cmd.command && state.commandStatus == EMCMOT_COMMAND_OK);
+    do snapshot(); while (state.commandNumEcho != sequence);
+    assert(state.commandEcho == cmd.command && state.commandStatus == expected);
+    assert(!!(state.motionFlag & EMCMOT_MOTION_ERROR_BIT) == (expected != EMCMOT_COMMAND_OK));
+}
+
+static void send_command(emcmot_command_t cmd) {
+    send_with_status(cmd, EMCMOT_COMMAND_OK);
 }
 
 #define SEND(code, ...) send_command((emcmot_command_t){.command=code, __VA_ARGS__})
@@ -179,6 +188,33 @@ static void check_joint_fault(const char *halcmd, const char *pin) {
     assert(!(joint->flag & EMCMOT_JOINT_ERROR_BIT) && (joint->flag & EMCMOT_JOINT_ENABLE_BIT));
 }
 
+static void check_spindle_commands(const char *halcmd) {
+    const spindle_status_t *spindle = &state.spindle_status[0];
+    SEND(EMCMOT_SET_SPINDLE_PARAMS, .spindle=0, .minLimit=-800., .maxLimit=1000.,
+         .min_pos_speed=100., .max_neg_speed=-100., .offset=100.);
+    SEND(EMCMOT_SPINDLE_ON, .spindle=-1, .state=1, .vel=-1200., .wait_for_spindle_at_speed=1);
+    assert(spindle->state == 1 && spindle->speed == -800. && spindle->direction == -1);
+    assert(!spindle->brake && state.atspeed_next_feed);
+    SEND(EMCMOT_SPINDLE_DECREASE, .spindle=0);
+    assert(spindle->speed == -700.);
+    SEND(EMCMOT_SPINDLE_INCREASE, .spindle=0);
+    assert(spindle->speed == -800.);
+    SEND(EMCMOT_SPINDLE_ORIENT, .spindle=0, .orientation=45., .mode=1);
+    assert(spindle->orient_state == EMCMOT_ORIENT_IN_PROGRESS && !spindle->state && !spindle->brake);
+    set_hal_pin(halcmd, "spindle.0.is-oriented", "1");
+    while (spindle->orient_state == EMCMOT_ORIENT_IN_PROGRESS) sample();
+    assert(spindle->orient_state == EMCMOT_ORIENT_COMPLETE && spindle->locked && spindle->brake);
+    set_hal_pin(halcmd, "spindle.0.is-oriented", "0");
+    SEND(EMCMOT_SPINDLE_BRAKE_RELEASE, .spindle=0);
+    assert(!spindle->brake);
+    SEND(EMCMOT_SPINDLE_OFF, .spindle=-1);
+    assert(!spindle->state && spindle->speed == 0. && spindle->brake);
+    SEND(EMCMOT_SPINDLE_ON, .spindle=0);
+    SEND(EMCMOT_SPINDLE_OFF, .spindle=0);
+    assert(!state.atspeed_next_feed);
+    puts("Spindle: reverse speed limits, adjustment, orientation, brake and at-speed wait");
+}
+
 static void check_global_fault(const char *halcmd, const char *pin, int active) {
     set_hal_pin(halcmd, pin, active ? "1" : "0");
     while (state.motionFlag & EMCMOT_MOTION_ENABLE_BIT) sample();
@@ -289,7 +325,28 @@ int main(int argc, char **argv) {
     check_global_fault(argv[1], "motion.enable", 0);
     check_global_fault(argv[1], "spindle.0.amp-fault-in", 1);
     puts("Global faults: motion-enable input and spindle amplifier fault disabled motion");
+    check_spindle_commands(argv[1]);
+    SEND(EMCMOT_COORD);
+    while (!(state.motionFlag & EMCMOT_MOTION_COORD_BIT)) sample();
+    send_with_status((emcmot_command_t){.command=EMCMOT_SET_LINE, .motion_type=2,
+        .pos.tran.x=2., .vel=.25, .ini_maxvel=1., .acc=20., .turn=-1},
+        EMCMOT_COMMAND_INVALID_PARAMS);
+    assert(!state.depth);
+    SEND(EMCMOT_ABORT);
+    set_hal_pin(argv[1], "motion.probe-input", "1");
+    unsigned probe_tick = state.heartbeat;
+    while (state.heartbeat - probe_tick < 3) sample();
+    send_with_status((emcmot_command_t){.command=EMCMOT_PROBE, .motion_type=5,
+        .pos.tran={stopped+.06,jog_y,0}, .vel=.25, .ini_maxvel=1., .acc=20.},
+        EMCMOT_COMMAND_BAD_EXEC);
+    assert(!state.depth && !state.probing);
+    set_hal_pin(argv[1], "motion.probe-input", "0");
+    SEND(EMCMOT_ABORT);
     SEND(EMCMOT_DISABLE);
     while (state.motionFlag & EMCMOT_MOTION_ENABLE_BIT) sample();
+    send_with_status((emcmot_command_t){.command=EMCMOT_SET_LINE},
+        EMCMOT_COMMAND_INVALID_COMMAND);
+    assert(!state.depth);
+    puts("Admission: rejected an out-of-range line, a pre-tripped probe and a disabled move");
     return shmdt(motion) != 0;
 }

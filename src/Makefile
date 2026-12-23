@@ -526,8 +526,9 @@ TARGETS += ../bin/halshow
 # And make userspace depend on $(TARGETS)
 # PathView is built into the regular user-space install. No Cargo downloads.
 PV_CACHE := ../lib/python/rs274/libpathview_cache.so
-$(PV_CACHE): pathview/src/lib.rs pathview/src/store.rs pathview/src/preview.rs
-	rustc --edition=2021 --crate-type cdylib --crate-name pathview_cache -C opt-level=3 -o $@ $<
+$(PV_CACHE): pathview/src/lib.rs $(filter-out pathview/src/lib.rs,$(wildcard pathview/src/*.rs)) rust/toolchain.sh ../rust-toolchain
+	$(Q)unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS; . ./rust/toolchain.sh && \
+	    rustc --edition=2021 --crate-type cdylib --crate-name pathview_cache -C opt-level=3 -o $@ $<
 
 userspace: $(TARGETS) $(PV_CACHE)
 
@@ -857,7 +858,7 @@ install-kernel-dep:
 	$(DIR)	$(DESTDIR)$(moduledir)/linuxcnc \
 		$(DESTDIR)$(bindir) \
 		$(DESTDIR)$(sysconfdir)/linuxcnc
-	$(FILE) ../rtlib/*$(MODULE_EXT) $(DESTDIR)$(EMC2_RTLIB_DIR)
+	$(FILE) $(filter-out ../rtlib/tpmod.so ../rtlib/motmod_c.so,$(wildcard ../rtlib/*$(MODULE_EXT))) $(DESTDIR)$(EMC2_RTLIB_DIR)
 	$(SETUID) ../bin/linuxcnc_module_helper $(DESTDIR)$(bindir)
 ifneq "$(BUILD_SYS)" "uspace"
 	$(FILE) Module.symvers $(DESTDIR)$(EMC2_RTLIB_DIR)
@@ -1220,13 +1221,14 @@ obj-m += 5axiskins.o
 5axiskins-objs += $(USERKFUNCS)
 #----------------------------------------------------------------
 
+ifneq ($(BUILD_SYS),uspace)
+$(error LinuxCNC-RS requires --with-realtime=uspace)
+endif
 obj-$(CONFIG_MOTMOD) += motmod.o
-motmod-objs := emc/kinematics/cubic.o
-motmod-objs += emc/motion/axis.o
+motmod-objs := emc/motion/axis.o
 motmod-objs += emc/motion/motion.o
 motmod-objs += emc/motion/command.o
 motmod-objs += emc/motion/control.o
-motmod-objs += emc/motion/simple_tp.o
 motmod-objs += emc/motion/emcmotutil.o
 motmod-objs += emc/motion/stashf.o
 motmod-objs += emc/motion/dbuf.o
@@ -1238,7 +1240,6 @@ homemod-objs += emc/motion/homing.o
 obj-m += tpmod.o
 tpmod-objs := emc/tp/tpmod.o
 tpmod-objs += emc/tp/tc.o
-tpmod-objs += emc/tp/tcq.o
 tpmod-objs += emc/tp/tp.o
 tpmod-objs += emc/tp/spherical_arc.o
 tpmod-objs += emc/tp/blendmath.o
@@ -1343,10 +1344,7 @@ endif
 ../rtlib/opto_ac5$(MODULE_EXT): $(addprefix objects/rt,$(opto_ac5-objs))
 ../rtlib/scope_rt$(MODULE_EXT): $(addprefix objects/rt,$(scope_rt-objs))
 ../rtlib/hal_lib$(MODULE_EXT): $(addprefix objects/rt,$(hal_lib-objs))
-ifneq ($(BUILD_SYS),uspace)
-../rtlib/motmod$(MODULE_EXT): $(addprefix objects/rt,$(motmod-objs))
-endif
-../rtlib/tpmod$(MODULE_EXT): $(addprefix objects/rt,$(tpmod-objs))
+
 ../rtlib/homemod$(MODULE_EXT): $(addprefix objects/rt,$(homemod-objs))
 ../rtlib/trivkins$(MODULE_EXT): $(addprefix objects/rt,$(trivkins-objs))
 ../rtlib/5axiskins$(MODULE_EXT): $(addprefix objects/rt,$(5axiskins-objs))

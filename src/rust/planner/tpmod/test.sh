@@ -16,7 +16,11 @@ cc=${CC:-gcc}
 set -- -O2 -ffp-contract=off -fPIC -DUSPACE -DRTAPI -D_GNU_SOURCE -Drealtime \
     -D__MODULE__ -DSIM -Iemc/tp -Iemc/motion -Iemc/nml_intf -Iemc/kinematics \
     -Ilibnml/posemath -Irtapi -Ihal
-for src in emc/tp/tpmod.c emc/tp/tc.c emc/tp/tp.c emc/tp/spherical_arc.c \
+ref=${LINUXCNC_REFERENCE_SRC:?Set to the reference LinuxCNC src directory}
+for src in tpmod tc tp tcq; do
+    "$cc" "$@" -c "$ref/emc/tp/$src.c" -o "$work/$src.o"
+done
+for src in emc/tp/spherical_arc.c \
     emc/tp/blendmath.c emc/nml_intf/emcpose.c libnml/posemath/_posemath.c \
     libnml/posemath/sincos.c; do
     "$cc" "$@" -c "$src" -o "$work/$(basename "$src" .c).o"
@@ -24,15 +28,14 @@ done
 ld -r "$work/spherical_arc.o" "$work/emcpose.o" "$work/_posemath.o" \
     "$work/sincos.o" -o "$work/common.o"
 ld -r "$work/tp.o" "$work/tc.o" "$work/blendmath.o" -o "$work/stock.o"
-"$cc" "$@" -DTPMOD_RUST_PROFILE -c emc/tp/tpmod.c -o "$work/tpmod_rust.o"
-"$cc" "$@" -DTPMOD_RUST_PROFILE -c emc/tp/tp.c -o "$work/tp_rust.o"
-"$cc" "$@" -DTPMOD_RUST_PROFILE -c emc/tp/tc.c -o "$work/tc_rust.o"
+"$cc" "$@" -c emc/tp/tpmod.c -o "$work/tpmod_rust.o"
+"$cc" "$@" -c emc/tp/tp.c -o "$work/tp_rust.o"
+"$cc" "$@" -c emc/tp/tc.c -o "$work/tc_rust.o"
 sh "$sim/wrap-blends.sh" "$work/calls.o" "$work/tp_rust.o" "$work/tc_rust.o" "$work/blendmath.o"
 # Same export records as LinuxCNC's USPACE module linker.
 objdump -w -j .rtapi_export -t "$work/tpmod.o" "$work/common.o" "$work/stock.o" > "$work/symbols"
 awk 'BEGIN {print "{ global:"} /rtapi_exported_/ {print substr($6,16) ";"} END {print "local: *; };"}' \
     "$work/symbols" > "$work/exports.ver"
-"$cc" "$@" -c emc/tp/tcq.c -o "$work/tcq.o"
 ld -r "$work/tpmod.o" "$work/stock.o" "$work/tcq.o" -o "$work/c.o"
 "$cc" "$@" -DTPMOD_RUST_BLEND -c rust/planner/blend_adapter.c -o "$work/blend.o"
 "$cc" "$@" -c rust/planner/queue_adapter.c -o "$work/adapter.o"

@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=LinuxCNC-RS
-Comment=LinuxCNC 2.9.10 with experimental preview cache
+Comment=LinuxCNC with Rust motion control and path preview
 Exec=/usr/bin/linuxcnc-rs
 Icon=applications-engineering
 Terminal=false

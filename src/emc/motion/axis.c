@@ -25,7 +25,6 @@ typedef struct {
     simple_tp_t ext_offset_tp;      /* planner for external coordinate offsets*/
 } emcmot_axis_t;
 
-#ifdef MOTMOD_RUST_JOINTS
 #include <stddef.h>
 typedef struct {
     double scale, acceleration_fraction;
@@ -48,7 +47,6 @@ extern int motion_axis_offset_request(emcmot_axis_t *, const RustExternalOffset 
 extern int motion_axis_coord_offset(emcmot_axis_t *, double *, double);
 extern int motion_axis_teleop(emcmot_axis_t *, double);
 extern int motion_axis_constraint(const emcmot_axis_t *, double);
-#endif
 
 typedef struct {
     hal_float_t *pos_cmd;           /* RPI: commanded position */
@@ -286,92 +284,22 @@ double axis_get_ext_offset_curr_pos(int axis_num)
 
 void axis_jog_cont(int axis_num, double vel, long servo_period)
 {
-#ifdef MOTMOD_RUST_JOINTS
     motion_axis_jog(&axis_array[axis_num], 0., vel, 0);
-#else
-    emcmot_axis_t *axis = &axis_array[axis_num];
-
-    if (vel > 0.0) {
-        axis->teleop_tp.pos_cmd = axis->max_pos_limit;
-    } else {
-        axis->teleop_tp.pos_cmd = axis->min_pos_limit;
-    }
-
-    axis->teleop_tp.max_vel = fabs(vel);
-    axis->teleop_tp.max_acc = axis->acc_limit;
-    axis->kb_ajog_active = 1;
-    axis->teleop_tp.enable = 1;
-#endif
 }
 
 void axis_jog_incr(int axis_num, double offset, double vel, long servo_period)
 {
-#ifdef MOTMOD_RUST_JOINTS
     motion_axis_jog(&axis_array[axis_num], offset, vel, 1);
-#else
-    emcmot_axis_t *axis = &axis_array[axis_num];
-    double tmp1;
-
-    if (vel > 0.0) {
-        tmp1 = axis->teleop_tp.pos_cmd + offset;
-    } else {
-        tmp1 = axis->teleop_tp.pos_cmd - offset;
-    }
-
-    if (tmp1 > axis->max_pos_limit) { return; }
-    if (tmp1 < axis->min_pos_limit) { return; }
-
-    axis->teleop_tp.pos_cmd = tmp1;
-    axis->teleop_tp.max_vel = fabs(vel);
-    axis->teleop_tp.max_acc = axis->acc_limit;
-    axis->kb_ajog_active = 1;
-    axis->teleop_tp.enable = 1;
-#endif
 }
 
 void axis_jog_abs(int axis_num, double offset, double vel)
 {
-#ifdef MOTMOD_RUST_JOINTS
     motion_axis_jog(&axis_array[axis_num], offset, vel, 2);
-#else
-    emcmot_axis_t *axis = &axis_array[axis_num];
-    double tmp1;
-
-    axis->kb_ajog_active = 1;
-    if (axis->wheel_ajog_active) { return; }
-    if (vel > 0.0) {
-        tmp1 = axis->teleop_tp.pos_cmd + offset;
-    } else {
-        tmp1 = axis->teleop_tp.pos_cmd - offset;
-    }
-    if (tmp1 > axis->max_pos_limit) { return; }
-    if (tmp1 < axis->min_pos_limit) { return; }
-    axis->teleop_tp.pos_cmd = tmp1;
-    axis->teleop_tp.max_vel = fabs(vel);
-    axis->teleop_tp.max_acc = axis->acc_limit;
-    axis->kb_ajog_active = 1;
-    axis->teleop_tp.enable = 1;
-#endif
 }
 
 bool axis_jog_abort(int axis_num, bool immediate)
 {
-#ifdef MOTMOD_RUST_JOINTS
     return motion_axis_abort(&axis_array[axis_num], immediate) != 0;
-#else
-    bool aborted = 0;
-    emcmot_axis_t *axis = &axis_array[axis_num];
-    if (axis->teleop_tp.enable) {
-        aborted = 1;
-    }
-    axis->teleop_tp.enable = 0;
-    axis->kb_ajog_active = 0;
-    axis->wheel_ajog_active = 0;
-    if (immediate) {
-        axis->teleop_tp.curr_vel = 0.0;
-    }
-    return aborted;
-#endif
 }
 
 bool axis_jog_abort_all(bool immediate)
@@ -399,7 +327,6 @@ bool axis_jog_is_active(void)
 
 void axis_handle_jogwheels(bool motion_teleop_flag, bool motion_enable_flag, bool homing_is_active)
 {
-#ifdef MOTMOD_RUST_JOINTS
     static int first_pass = 1;
     for (int n = 0; n < EMCMOT_MAX_AXIS; n++) {
         const axis_hal_t *hal = &hal_data->axis[n];
@@ -419,75 +346,6 @@ void axis_handle_jogwheels(bool motion_teleop_flag, bool motion_enable_flag, boo
         }
     }
     first_pass = 0;
-#else
-    int axis_num;
-    emcmot_axis_t *axis;
-    axis_hal_t *axis_data;
-    int new_ajog_counts, delta;
-    double distance, pos, stop_dist;
-    static int first_pass = 1;	/* used to set initial conditions */
-
-    for (axis_num = 0; axis_num < EMCMOT_MAX_AXIS; axis_num++) {
-        double aaccel_limit;
-        axis = &axis_array[axis_num];
-        axis_data = &hal_data->axis[axis_num];
-
-        // disallow accel bogus fractions
-        if (   (*(axis_data->ajog_accel_fraction) > 1)
-            || (*(axis_data->ajog_accel_fraction) < 0) ) {
-            aaccel_limit = axis->acc_limit;
-        } else {
-            aaccel_limit = *(axis_data->ajog_accel_fraction) * axis->acc_limit;
-        }
-
-        new_ajog_counts = *(axis_data->ajog_counts);
-        delta = new_ajog_counts - axis->old_ajog_counts;
-        axis->old_ajog_counts = new_ajog_counts;
-        if ( first_pass ) { continue; }
-        if ( delta == 0 ) {
-            //just update counts
-            continue;
-        }
-        if (!motion_teleop_flag) {
-            axis->teleop_tp.enable = 0;
-            return;
-        }
-        if (!motion_enable_flag)              { continue; }
-        if ( *(axis_data->ajog_enable) == 0 ) { continue; }
-        if (homing_is_active)                 { continue; }
-        if (axis->kb_ajog_active)             { continue; }
-
-        if (axis->locking_joint >= 0) {
-            rtapi_print_msg(RTAPI_MSG_ERR,
-            "Cannot wheel jog a locking indexer AXIS_%c\n",
-            "XYZABCUVW"[axis_num]);
-            continue;
-        }
-
-        distance = delta * *(axis_data->ajog_scale);
-        pos = axis->teleop_tp.pos_cmd + distance;
-        if ( *(axis_data->ajog_vel_mode) ) {
-            double v = axis->vel_limit;
-            /* compute stopping distance at max speed */
-            stop_dist = v * v / ( 2 * aaccel_limit);
-            /* if commanded position leads the actual position by more
-               than stopping distance, discard excess command */
-            if ( pos > axis->pos_cmd + stop_dist ) {
-                pos = axis->pos_cmd + stop_dist;
-            } else if ( pos < axis->pos_cmd - stop_dist ) {
-                pos = axis->pos_cmd - stop_dist;
-            }
-        }
-        if (pos > axis->max_pos_limit) { break; }
-        if (pos < axis->min_pos_limit) { break; }
-        axis->teleop_tp.pos_cmd = pos;
-        axis->teleop_tp.max_vel = axis->vel_limit;
-        axis->teleop_tp.max_acc = aaccel_limit;
-        axis->wheel_ajog_active = 1;
-        axis->teleop_tp.enable  = 1;
-    }
-    first_pass = 0;
-#endif
 }
 
 void axis_sync_teleop_tp_to_carte_pos(int extfactor, double *pcmd_p[])
@@ -522,7 +380,6 @@ void axis_apply_ext_offsets_to_carte_pos(int extfactor, double *pcmd_p[])
 
 hal_bit_t axis_plan_external_offsets(double servo_period, bool motion_enable_flag, bool all_homed)
 {
-#ifdef MOTMOD_RUST_JOINTS
     static int first_pass = 1;
     hal_bit_t active = 0;
     for (int n = 0; n < EMCMOT_MAX_AXIS; n++) {
@@ -539,255 +396,32 @@ hal_bit_t axis_plan_external_offsets(double servo_period, bool motion_enable_fla
     }
     first_pass = 0;
     return active;
-#else
-    static int first_pass = 1;
-    int n;
-    emcmot_axis_t *axis;
-    axis_hal_t *axis_data;
-    int new_eoffset_counts, delta;
-    static int last_eoffset_enable[EMCMOT_MAX_AXIS];
-    double ext_offset_epsilon;
-    hal_bit_t eoffset_active;
-
-    eoffset_active = 0;
-
-    for (n = 0; n < EMCMOT_MAX_AXIS; n++) {
-        axis = &axis_array[n];
-        // coord,teleop updates done in get_pos_cmds()
-        axis->ext_offset_tp.max_vel = axis->ext_offset_vel_limit;
-        axis->ext_offset_tp.max_acc = axis->ext_offset_acc_limit;
-
-        axis_data = &hal_data->axis[n];
-
-        new_eoffset_counts       = *(axis_data->eoffset_counts);
-        delta                    = new_eoffset_counts - axis->old_eoffset_counts;
-        axis->old_eoffset_counts = new_eoffset_counts;
-
-        *(axis_data->external_offset)  = axis->ext_offset_tp.curr_pos;
-        axis->ext_offset_tp.enable = 1;
-        if ( first_pass ) {
-            *(axis_data->external_offset) = 0;
-            continue;
-        }
-
-        // Use stopping criterion of simple_tp.c:
-        ext_offset_epsilon = TINY_DP(axis->ext_offset_tp.max_acc, servo_period);
-        if (fabs(*(axis_data->external_offset)) > ext_offset_epsilon) {
-            eoffset_active = 1;
-        }
-        if ( !*(axis_data->eoffset_enable) ) {
-            axis->ext_offset_tp.enable = 0;
-            // Detect disabling of eoffsets:
-            //   At very high accel, simple planner may terminate with
-            //   a larger position value than occurs at more realistic accels.
-            if (last_eoffset_enable[n]
-                && (fabs(*(axis_data->external_offset)) > ext_offset_epsilon)
-                && motion_enable_flag
-                && axis->ext_offset_tp.enable) {
-                // to stdout only:
-                rtapi_print_msg(RTAPI_MSG_NONE,
-                           "*** Axis_%c External Offset=%.4g eps=%.4g\n"
-                           "*** External Offset disabled while NON-zero\n"
-                           "*** To clear: re-enable & zero or use Machine-Off\n",
-                           "XYZABCUVW"[n],
-                           *(axis_data->external_offset),
-                           ext_offset_epsilon);
-            }
-            last_eoffset_enable[n] = 0;
-            continue; // Note: if   not eoffset_enable
-                      //       then planner disabled and no pos_cmd updates
-                      //       useful for eoffset_pid hold
-        }
-        last_eoffset_enable[n] = 1;
-        if (*(axis_data->eoffset_clear)) {
-            axis->ext_offset_tp.pos_cmd             = 0;
-            *(axis_data->external_offset_requested) = 0;
-            continue;
-        }
-        if (delta == 0)           { continue; }
-        if (!all_homed)           { continue; }
-        if (!motion_enable_flag)  { continue; }
-
-        axis->ext_offset_tp.pos_cmd   += delta *  *(axis_data->eoffset_scale);
-        *(axis_data->external_offset_requested) = axis->ext_offset_tp.pos_cmd;
-    } // for n
-    first_pass = 0;
-
-    return eoffset_active;
-#endif
 }
 
 /* For each axis, return -1 if over negative limit, 1 if over positive limit,
    or 0 if in range */
 void axis_check_constraints(double pos[], int failing_axes[])
 {
-#ifdef MOTMOD_RUST_JOINTS
     for (int n = 0; n < EMCMOT_MAX_AXIS; n++) {
         failing_axes[n] = motion_axis_constraint(&axis_array[n], pos[n]);
     }
-#else
-    int axis_num;
-    double eps = 1e-308;
-
-    for (axis_num = 0; axis_num < EMCMOT_MAX_AXIS; axis_num += 1) {
-        double nl = axis_array[axis_num].min_pos_limit;
-        double pl = axis_array[axis_num].max_pos_limit;
-        failing_axes[axis_num] = 0;
-
-        if (   (fabs(pos[axis_num]) < eps)
-            && (fabs(axis_array[axis_num].min_pos_limit) < eps)
-            && (fabs(axis_array[axis_num].max_pos_limit) < eps) ) {
-            continue;
-        }
-
-        if (pos[axis_num] < (nl - 0.000000000001)) { // see pull request #1047
-            failing_axes[axis_num] = -1;
-        }
-
-        if (pos[axis_num] > (pl + 0.000000000001)) { // see pull request #1047
-            failing_axes[axis_num] = 1;
-        }
-    }
-#endif
 }
 
 int axis_update_coord_with_bound(double *pcmd_p[], double servo_period)
 {
-#ifdef MOTMOD_RUST_JOINTS
     int limited = 0;
     for (int n = 0; n < EMCMOT_MAX_AXIS; n++) {
         limited |= motion_axis_coord_offset(&axis_array[n], pcmd_p[n], servo_period);
     }
     return limited;
-#else
-    int n;
-    int ans = 0;
-    emcmot_axis_t *axis;
-    double save_pos_cmd[EMCMOT_MAX_AXIS];
-    double save_offset_cmd[EMCMOT_MAX_AXIS];
-
-    for (n = 0; n < EMCMOT_MAX_AXIS; n++) {
-        axis = &axis_array[n];
-        save_pos_cmd[n]     = *pcmd_p[n];
-        save_offset_cmd[n]  = axis->ext_offset_tp.pos_cmd;
-        simple_tp_update(&(axis->ext_offset_tp), servo_period);
-    }
-    axis_apply_ext_offsets_to_carte_pos(+1, pcmd_p); // add external offsets
-
-    for (n = 0; n < EMCMOT_MAX_AXIS; n++) {
-        axis = &axis_array[n];
-        //workaround: axis letters not in [TRAJ]COORDINATES
-        //            have min_pos_limit == max_pos_lim == 0
-        if ( (0 == axis->max_pos_limit) && (0 == axis->min_pos_limit) ) {
-            continue;
-        }
-        if (axis->ext_offset_tp.curr_pos == 0) {
-           continue; // don't claim violation if no offset
-        }
-
-        if (*pcmd_p[n] >= axis->max_pos_limit) {
-            // hold carte_pos_cmd at the limit:
-            *pcmd_p[n]  = axis->max_pos_limit;
-            // stop growth of offsetting position:
-            axis->ext_offset_tp.curr_pos = axis->max_pos_limit
-                                         - save_pos_cmd[n];
-            if (axis->ext_offset_tp.pos_cmd > save_offset_cmd[n]) {
-                axis->ext_offset_tp.pos_cmd = save_offset_cmd[n];
-            }
-            axis->ext_offset_tp.curr_vel = 0;
-            ans++;
-            continue;
-        }
-        if (*pcmd_p[n] <= axis->min_pos_limit) {
-            *pcmd_p[n]  = axis->min_pos_limit;
-            axis->ext_offset_tp.curr_pos = axis->min_pos_limit
-                                         - save_pos_cmd[n];
-            if (axis->ext_offset_tp.pos_cmd < save_offset_cmd[n]) {
-                axis->ext_offset_tp.pos_cmd = save_offset_cmd[n];
-            }
-            axis->ext_offset_tp.curr_vel = 0;
-            ans++;
-        }
-    }
-    if (ans > 0) { return 1; }
-    return 0;
-#endif
 }
 
-#ifndef MOTMOD_RUST_JOINTS
-static int update_teleop_with_check(int axis_num, simple_tp_t *the_tp, double servo_period)
-{
-    // 'the_tp' is the planner to update
-    // the tests herein apply to the sum of the offsets for both
-    // planners (teleop_tp and ext_offset_tp)
-    double save_curr_pos;
-    emcmot_axis_t *axis = &axis_array[axis_num];
-
-    save_curr_pos = the_tp->curr_pos;
-    simple_tp_update(the_tp, servo_period);
-
-    //workaround: axis letters not in [TRAJ]COORDINATES
-    //            have min_pos_limit == max_pos_lim == 0
-    if  ( (0 == axis->max_pos_limit) && (0 == axis->min_pos_limit) ) {
-        return 0;
-    }
-    if  ( (axis->ext_offset_tp.curr_pos + axis->teleop_tp.curr_pos)
-          >= axis->max_pos_limit) {
-        // positive error, restore save_curr_pos
-        the_tp->curr_pos = save_curr_pos;
-        the_tp->curr_vel = 0;
-        return 1;
-    }
-    if  ( (axis->ext_offset_tp.curr_pos + axis->teleop_tp.curr_pos)
-           <= axis->min_pos_limit) {
-        // negative error, restore save_curr_pos
-        the_tp->curr_pos = save_curr_pos;
-        the_tp->curr_vel = 0;
-        return 1;
-    }
-    return 0;
-}
-
-#endif
 
 int axis_calc_motion(double servo_period)
 {
-#ifdef MOTMOD_RUST_JOINTS
     int limited = 0;
     for (int n = 0; n < EMCMOT_MAX_AXIS; n++) {
         limited |= motion_axis_teleop(&axis_array[n], servo_period);
     }
     return limited;
-#else
-    int axis_num;
-    int violated_teleop_limit = 0;
-    emcmot_axis_t *axis;
-
-    for (axis_num = 0; axis_num < EMCMOT_MAX_AXIS; axis_num++) {
-        axis = &axis_array[axis_num];
-
-        // teleop_tp.max_vel is always positive
-        if (axis->teleop_tp.max_vel > axis->vel_limit) {
-            axis->teleop_tp.max_vel = axis->vel_limit;
-        }
-        if (update_teleop_with_check(axis_num, &(axis->teleop_tp), servo_period)) {
-            violated_teleop_limit = 1;
-        }
-
-        axis->teleop_vel_cmd = axis->teleop_tp.curr_vel;
-        axis->pos_cmd = axis->teleop_tp.curr_pos;
-
-        if (!axis->teleop_tp.active) {
-            axis->kb_ajog_active = 0;
-            axis->wheel_ajog_active = 0;
-        }
-
-        if (axis->ext_offset_tp.enable) {
-            if (update_teleop_with_check(axis_num, &(axis->ext_offset_tp), servo_period)) {
-                violated_teleop_limit = 1;
-            }
-        }
-    }
-    return violated_teleop_limit;
-#endif
 }

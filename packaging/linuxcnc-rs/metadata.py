@@ -56,13 +56,13 @@ if __name__=="__main__":
     paths=audit(stage)
     relations=deps(Path("debian/control").read_text(),shared(stage))
     (stage/"DEBIAN/control").write_text(f"""Package: {NAME}
-Version: 2.9.10+rs1
+Version: 2.9.10+rs2
 Architecture: {sys.argv[2]}
 Maintainer: LinuxCNC-RS Development <linuxcnc-rs@localhost>
 Section: misc
 Priority: optional
 Depends: {relations}
-Description: LinuxCNC-RS experimental parallel build
- Private LinuxCNC 2.9.10 tree with a Rust GL cache for simulation testing.
+Description: LinuxCNC-RS USPACE controller
+ LinuxCNC 2.9.10 with Rust motion control, trajectory planning and path preview.
 """)
     print(len(paths),"private package files checked")

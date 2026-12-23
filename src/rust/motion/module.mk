@@ -19,17 +19,15 @@ objects/motmod_rust_core.o: $(wildcard $(RUST_MOTION_DIR)/src/*.rs) \
 	    -u motion_axis_offset_request -u motion_axis_coord_offset -u motion_axis_constraint \
 	    -u motion_axis_teleop -u motion_feed_scale -u motion_spindle_scale \
 	    -u motion_check_faults -u motion_servo_cycle -u motion_command_cycle \
-	    -u motion_request_mode -u motion_run_command objects/motmod_rust.o -o $@
+	    -u motion_request_mode -u motion_run_command -u motion_admit_move \
+	    -u motion_joint_endpoint -u motion_joint_hard_limit \
+	    -u motion_jog_limits -u motion_joint_jog -u motion_joint_jog_abort \
+	    -u motion_spindle_command -u motion_spindle_output -u motion_spindle_orient_feedback \
+	    -u motion_spindle_index -u motion_comp_append \
+	    -u motion_config_count -u motion_config_override -u motion_config_enable \
+	    -u motion_config_ferror -u motion_config_limit_override \
+	    -u motion_feed_output -u motion_motor_command -u motion_free_velocity \
+	    -u motion_publish_joint -u motion_publish_step \
+	    -u motion_cartesian_feedback -u motion_position_cycle objects/motmod_rust.o -o $@
 
-# Use the stock object's dependency file for the shared motion headers.
-objects/motmod_rust_control.o: emc/motion/control.c emc/motion/joint_io.h objects/rtemc/motion/control.o rust/motion/module.mk
-	$(Q)$(CC) -c $(OPT) $(DEBUG) $(EXTRA_DEBUG) -DRTAPI $(EXTRA_CFLAGS) -DMOTMOD_RUST_JOINTS $< -o $@
-
-objects/motmod_rust_axis.o: emc/motion/axis.c objects/rtemc/motion/axis.o rust/motion/module.mk
-	$(Q)$(CC) -c $(OPT) $(DEBUG) $(EXTRA_DEBUG) -DRTAPI $(EXTRA_CFLAGS) -DMOTMOD_RUST_JOINTS $< -o $@
-
-objects/motmod_rust_command.o: emc/motion/command.c objects/rtemc/motion/command.o rust/motion/module.mk
-	$(Q)$(CC) -c $(OPT) $(DEBUG) $(EXTRA_DEBUG) -DRTAPI $(EXTRA_CFLAGS) -DMOTMOD_RUST_JOINTS $< -o $@
-
-motmod_inputs := $(filter-out objects/rtemc/kinematics/cubic.o objects/rtemc/motion/simple_tp.o objects/rtemc/motion/control.o objects/rtemc/motion/axis.o objects/rtemc/motion/command.o,$(call TORTOBJS,motmod.o))
-../rtlib/motmod.so: $(motmod_inputs) objects/motmod_rust_command.o objects/motmod_rust_axis.o objects/motmod_rust_control.o objects/motmod_rust_core.o
+../rtlib/motmod.so: $(call TORTOBJS,motmod.o) objects/motmod_rust_core.o

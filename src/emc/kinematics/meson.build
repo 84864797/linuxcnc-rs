@@ -5,7 +5,6 @@ kinematics_srcs = files([
 'pumakins.c',
 'scarakins.c',
 'trivkins.c',
-'cubic.c',
 'genhexkins.c',
 'maxkins.c',
 'rotatekins.c',

@@ -191,45 +191,115 @@ enum Event {
     End,
 }
 
-// Match pydraw_lines: bitwise continuity and separate strips on selection
-// changes. Only compact XYZ blocks with identity geometry are eligible.
+// Geometry is evaluated in configured order, including repeated and signed axes.
 #[cfg(any(test, target_os = "linux"))]
-fn strips(b: &Block, selection: bool, mut emit: impl FnMut(Event)) -> bool {
-    if b.stride != XYZ || b.low < i32::MIN as i64 || b.high > i32::MAX as i64 {
+struct Geometry<'a> {
+    axes: &'a [u8],
+    origin: [f64; 3],
+    rotation_mask: u32,
+    respect_offsets: bool,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl Geometry<'_> {
+    fn vertex(&self, point: &[f64; 9]) -> [f64; 3] {
+        let mut vertex = [0.; 3];
+        let mut sign = 1.;
+        for axis in self.axes {
+            match axis {
+                b'-' => { sign = -1.; continue; }
+                b'X' => vertex[0] += point[0] * sign,
+                b'Y' => vertex[1] += point[1] * sign,
+                b'Z' => vertex[2] += point[2] * sign,
+                b'U' => vertex[0] += point[6] * sign,
+                b'V' => vertex[1] += point[7] * sign,
+                b'W' => vertex[2] += point[8] * sign,
+                b'A'..=b'C' => {
+                    let rotary = usize::from(axis - b'A');
+                    if self.rotation_mask & (1 << (rotary + 3)) != 0 {
+                        let (x, y) = [(1, 2), (0, 2), (0, 1)][rotary];
+                        let angle = point[rotary + 3] * sign * std::f64::consts::PI / 180.;
+                        let (sin, cos) = angle.sin_cos();
+                        let (mut a, mut b) = (vertex[x], vertex[y]);
+                        if self.respect_offsets {
+                            a -= self.origin[x];
+                            b -= self.origin[y];
+                        }
+                        (vertex[x], vertex[y]) = (a * cos - b * sin, a * sin + b * cos);
+                    }
+                }
+                _ => continue,
+            }
+            sign = 1.;
+        }
+        vertex
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn endpoints(row: &[u64], width: usize) -> ([f64; 9], [f64; 9]) {
+    let mut start = [0.; 9];
+    let mut end = [0.; 9];
+    for i in 0..width {
+        start[i] = f64::from_bits(row[1+i]);
+        end[i] = f64::from_bits(row[1+width+i]);
+    }
+    (start, end)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn line_points(start: [f64; 9], end: [f64; 9], mut emit: impl FnMut([f64; 9], bool)) {
+    if start[3..6] == end[3..6] {
+        emit(end, true);
+        return;
+    }
+    let delta = (3..6).map(|axis| (end[axis] - start[axis]).abs()).fold(0., f64::max);
+    let steps = (delta / 10.).max(10.).ceil() as i32;
+    for i in 1..=steps {
+        let fraction = f64::from(i) / f64::from(steps);
+        let point = std::array::from_fn(|j| fraction * end[j] + (1. - fraction) * start[j]);
+        emit(point, i == steps);
+    }
+}
+
+// Match pydraw_lines: bitwise continuity and separate strips on selection changes.
+#[cfg(any(test, target_os = "linux"))]
+fn strips(b: &Block, selection: bool, geometry: Option<&Geometry>, mut emit: impl FnMut(Event)) -> bool {
+    if (geometry.is_none() && b.stride != XYZ) || b.low < i32::MIN as i64 || b.high > i32::MAX as i64 {
         return false;
     }
+    let width = if b.stride == XYZ { 3 } else { 9 };
     let mut prev = None;
     let mut name = -1;
-    let vertex = |p: &[u64]| {
-        Event::Vertex([
-            f64::from_bits(p[0]),
-            f64::from_bits(p[1]),
-            f64::from_bits(p[2]),
-        ])
+    let vertex = |point: &[f64; 9]| {
+        Event::Vertex(match geometry {
+            Some(geometry) => geometry.vertex(point),
+            None => [point[0], point[1], point[2]],
+        })
     };
-    for r in b.words.chunks_exact(XYZ) {
-        let line = r[0] as i32;
+    for row in b.words.chunks_exact(b.stride) {
+        let line = row[0] as i32;
         let change = selection && line != name;
-        if prev != Some(&r[1..4]) || change {
+        let (start, end) = endpoints(row, width);
+        if prev != Some(&row[1..1+width]) || change {
             if prev.is_some() {
-                emit(Event::End)
+                emit(Event::End);
             }
             emit(Event::Begin(if change { Some(line) } else { None }));
             name = line;
-            emit(vertex(&r[1..4]));
+            emit(vertex(&start));
         }
-        emit(vertex(&r[4..7]));
-        prev = Some(&r[4..7]);
+        line_points(start, end, |point, _| emit(vertex(&point)));
+        prev = Some(&row[1+width..1+2*width]);
     }
     if prev.is_some() {
-        emit(Event::End)
+        emit(Event::End);
     }
     true
 }
 
 #[cfg(target_os = "linux")]
-#[no_mangle]
-pub unsafe extern "C" fn pv_draw_xyz(block: *const Block, selection: i32) -> i32 {
+fn draw_event(event: Event) {
     #[link(name = "GL")]
     extern "C" {
         fn glBegin(mode: u32);
@@ -237,19 +307,150 @@ pub unsafe extern "C" fn pv_draw_xyz(block: *const Block, selection: i32) -> i32
         fn glLoadName(name: u32);
         fn glVertex3dv(p: *const f64);
     }
+    unsafe {
+        match event {
+            Event::Begin(name) => {
+                if let Some(n) = name {
+                    glLoadName(n as u32);
+                }
+                glBegin(0x0003); // GL_LINE_STRIP
+            }
+            Event::Vertex(v) => glVertex3dv(v.as_ptr()),
+            Event::End => glEnd(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub unsafe extern "C" fn pv_draw_xyz(block: *const Block, selection: i32) -> i32 {
     if block.is_null() {
         return 0;
     }
-    strips(&*block, selection != 0, |e| match e {
-        Event::Begin(name) => {
-            if let Some(n) = name {
-                glLoadName(n as u32)
-            }
-            glBegin(0x0003); // GL_LINE_STRIP
+    strips(&*block, selection != 0, None, draw_event) as i32
+}
+
+/// # Safety
+/// The context must be current and axes must contain len bytes.
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub unsafe extern "C" fn pv_draw_geometry(
+    block: *const Block, selection: i32, axes: *const u8, len: usize, origin: &[f64; 3],
+    rotation_mask: u32, respect_offsets: i32,
+) -> i32 {
+    if block.is_null() || axes.is_null() {
+        return 0;
+    }
+    let geometry = Geometry {
+        axes: std::slice::from_raw_parts(axes, len),
+        origin: *origin,
+        rotation_mask,
+        respect_offsets: respect_offsets != 0,
+    };
+    strips(&*block, selection != 0, Some(&geometry), draw_event) as i32
+}
+
+/// Draw the matching segments in the caller's GL_LINES primitive, and
+/// accumulate the unprojected endpoints for the selection center.
+///
+/// # Safety
+/// The current GL context and all supplied buffers must be valid.
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub unsafe extern "C" fn pv_highlight(
+    block: &Block, line: i64, axes: *const u8, len: usize, origin: &[f64; 3],
+    rotation_mask: u32, respect_offsets: i32, sum: &mut [f64; 4],
+) {
+    if line < block.low || line > block.high {
+        return;
+    }
+    let geometry = Geometry {
+        axes: std::slice::from_raw_parts(axes, len),
+        origin: *origin,
+        rotation_mask,
+        respect_offsets: respect_offsets != 0,
+    };
+    let width = if block.stride == XYZ { 3 } else { 9 };
+    let vertex = |point: [f64; 9]| draw_event(Event::Vertex(geometry.vertex(&point)));
+    for row in block.words.chunks_exact(block.stride) {
+        if row[0] as i64 != line {
+            continue;
         }
-        Event::Vertex(v) => glVertex3dv(v.as_ptr()),
-        Event::End => glEnd(),
-    }) as i32
+        let (start, end) = endpoints(row, width);
+        vertex(start);
+        line_points(start, end, |point, last| {
+            vertex(point);
+            if !last {
+                vertex(point);
+            }
+        });
+        for i in 0..3 {
+            sum[i] += start[i];
+            sum[i] += end[i];
+        }
+        sum[3] += 2.;
+    }
+}
+
+#[repr(C)]
+pub struct Dwell {
+    line: i32,
+    plane: i32,
+    position: [f64; 3],
+    color: [f64; 3],
+}
+
+/// # Safety
+/// A current GL context and count initialized dwell records are required.
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub unsafe extern "C" fn pv_draw_dwells(
+    dwells: *const Dwell, count: usize, alpha: f64, selection: i32, lathe: i32,
+) {
+    #[link(name = "GL")]
+    extern "C" {
+        fn glBegin(mode: u32);
+        fn glEnd();
+        fn glLoadName(name: u32);
+        fn glVertex3f(x: f32, y: f32, z: f32);
+        fn glColor4d(r: f64, g: f64, b: f64, a: f64);
+    }
+    let delta = 0.015625;
+    if selection == 0 {
+        glBegin(0x0001); // GL_LINES
+    }
+    for dwell in std::slice::from_raw_parts(dwells, count) {
+        if selection == 1 {
+            glLoadName(dwell.line as u32);
+            glBegin(0x0001);
+        } else {
+            glColor4d(dwell.color[0], dwell.color[1], dwell.color[2], alpha);
+        }
+        let (x, y) = if lathe == 1 || dwell.plane == 1 {
+            (0, 2)
+        } else if dwell.plane == 0 {
+            (0, 1)
+        } else {
+            (1, 2)
+        };
+        let corners = if x == 1 {
+            [(-1., -1.), (1., 1.), (1., -1.), (-1., 1.)]
+        } else {
+            [(-1., -1.), (1., 1.), (-1., 1.), (1., -1.)]
+        };
+        for index in [0, 1, 2, 3, 1, 0, 3, 2] {
+            let mut point = dwell.position;
+            point[x] += delta * corners[index].0;
+            point[y] += delta * corners[index].1;
+            glVertex3f(point[0] as f32, point[1] as f32, point[2] as f32);
+        }
+        if selection == 1 {
+            glEnd();
+        }
+    }
+    if selection == 0 {
+        glEnd();
+    }
 }
 
 #[test]
@@ -268,7 +469,7 @@ fn strips_and_chains() {
     rows[2][0] = 8;
     let events = |rows: &[[u64; FULL]], sel| {
         let mut v = Vec::new();
-        strips(&super::encode(rows).unwrap(), sel, |e| v.push(e));
+        strips(&super::encode(rows).unwrap(), sel, None, |e| v.push(e));
         v
     };
     assert_eq!(events(&rows, false).len(), 6);
@@ -281,4 +482,34 @@ fn strips_and_chains() {
     assert_eq!(events(&rows, false).len(), 9);
     rows[1][6] = 1;
     assert!(events(&rows, false).is_empty());
+}
+
+
+#[test]
+fn rotary_and_foam_geometry_preserve_selection_and_interpolation() {
+    let point = |x: f64, a: f64, u: f64, v: f64| [x, 2., 0., a, 0., 0., u, v, 0.];
+    let mut row = [0; FULL];
+    row[0] = 42;
+    let start = point(3., 0., 7., 8.);
+    let end = point(3., 90., 7., 8.);
+    for i in 0..9 {
+        row[i+1] = start[i].to_bits();
+        row[i+10] = end[i].to_bits();
+    }
+    let block = super::encode(&[row]).unwrap();
+    let mut geometry = Geometry {
+        axes: b"XYA-U",
+        origin: [0., 1., 0.],
+        rotation_mask: 8,
+        respect_offsets: true,
+    };
+    let mut events = Vec::new();
+    assert!(strips(&block, true, Some(&geometry), |e| events.push(e)));
+    assert_eq!(events[0], Event::Begin(Some(42)));
+    assert_eq!(events.len(), 13);
+    let Event::Vertex(last) = events[11] else { panic!("missing endpoint") };
+    assert_eq!((last[0], last[2]), (-4., 1.));
+    assert!(last[1].abs() < 1e-14);
+    geometry.axes = b"UV";
+    assert_eq!(geometry.vertex(&end), [7., 8., 0.]);
 }

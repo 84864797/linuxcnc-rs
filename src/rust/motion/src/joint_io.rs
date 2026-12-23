@@ -87,7 +87,92 @@ pub unsafe extern "C" fn motion_joint_feedback(
     }
 }
 
+#[repr(C)]
+pub struct JointStatus {
+    flags: u16,
+    homed: bool,
+    homing: bool,
+    position: f64,
+    feedback: f64,
+    velocity: f64,
+    acceleration: f64,
+    error: f64,
+    error_peak: f64,
+    backlash: f64,
+    maximum: f64,
+    minimum: f64,
+    minimum_error: f64,
+    maximum_error: f64,
+}
+
+/// # Safety
+/// The joint pointer must match the supplied layouts.
+#[no_mangle]
+pub unsafe extern "C" fn motion_publish_joint(
+    joint: *const u8, status: &mut JointStatus, homed: bool, homing: bool,
+    fields: &crate::joint::JointFields, io: &JointIoFields,
+) {
+    *status = JointStatus {
+        flags: joint.add(fields.flags).cast::<u16>().read(),
+        homed,
+        homing,
+        position: value(joint, fields.position),
+        feedback: value(joint, fields.feedback),
+        velocity: value(joint, fields.velocity),
+        acceleration: value(joint, fields.acceleration),
+        error: value(joint, io.error),
+        error_peak: value(joint, io.error_peak),
+        backlash: value(joint, io.backlash),
+        maximum: value(joint, fields.maximum),
+        minimum: value(joint, fields.minimum),
+        minimum_error: value(joint, io.minimum_error),
+        maximum_error: value(joint, io.maximum_error),
+    };
+}
+
 impl Compensation {
+    fn append(&mut self, nominal: f64, forward: f64, reverse: f64) -> i32 {
+        let count = self.entries as usize;
+        if count >= COMPENSATION_ENTRIES {
+            return 1;
+        }
+        // Keep the sentinels ordered and reject values that cannot be stored.
+        let forward = forward as f32;
+        let reverse = reverse as f32;
+        if !nominal.is_finite() || nominal >= f64::MAX
+            || !forward.is_finite() || !reverse.is_finite()
+        {
+            return 2;
+        }
+        let base = self.table.as_mut_ptr();
+        // The entry cursor may point at either table element.
+        unsafe {
+            let previous = base.add(count);
+            if nominal <= (*previous).nominal {
+                return 2;
+            }
+            if (*previous).nominal != -f64::MAX {
+                let span = nominal - (*previous).nominal;
+                let forward_slope = (f64::from(forward - (*previous).forward_trim) / span) as f32;
+                let reverse_slope = (f64::from(reverse - (*previous).reverse_trim) / span) as f32;
+                if !forward_slope.is_finite() || !reverse_slope.is_finite() {
+                    return 2;
+                }
+                (*previous).forward_slope = forward_slope;
+                (*previous).reverse_slope = reverse_slope;
+            } else {
+                (*previous).forward_trim = forward;
+                (*previous).reverse_trim = reverse;
+            }
+            let next = base.add(count + 1);
+            (*next).nominal = nominal;
+            (*next).forward_trim = forward;
+            (*next).reverse_trim = reverse;
+        }
+        self.entries += 1;
+        0
+    }
+
     fn correction(&mut self, position: f64, velocity: f64) -> Option<f64> {
         let count = self.entries.clamp(0, COMPENSATION_ENTRIES as i32) as usize;
         let base = self.table.as_mut_ptr();
@@ -114,6 +199,13 @@ impl Compensation {
             Some(f64::from(trim) + f64::from(slope) * (position - entry.nominal))
         }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn motion_comp_append(
+    compensation: &mut Compensation, nominal: f64, forward: f64, reverse: f64,
+) -> i32 {
+    compensation.append(nominal, forward, reverse)
 }
 
 fn filter(
@@ -177,4 +269,24 @@ pub unsafe extern "C" fn motion_joint_compensate(
     );
     store(joint, f.filtered, position);
     store(joint, f.filter_velocity, speed);
+}
+
+#[test]
+fn compensation_append_keeps_existing_entries_on_rejection() {
+    let mut compensation = Compensation {
+        entries: 0,
+        entry: core::ptr::null_mut(),
+        table: core::array::from_fn(|_| CompEntry {
+            nominal: f64::MAX, forward_trim: 0., reverse_trim: 0., forward_slope: 0., reverse_slope: 0.,
+        }),
+    };
+    compensation.table[0].nominal = -f64::MAX;
+    compensation.entry = compensation.table.as_mut_ptr();
+    assert_eq!(compensation.append(0., 0., 0.5), 0);
+    assert_eq!(compensation.append(2., 1., 0.25), 0);
+    assert_eq!(compensation.append(1., 4., 4.), 2);
+    assert_eq!(compensation.append(3., f64::NAN, 1.), 2);
+    assert_eq!(compensation.entries, 2);
+    assert_eq!(compensation.correction(1., 1.), Some(0.5));
+    assert_eq!(compensation.correction(1., -1.), Some(0.375));
 }

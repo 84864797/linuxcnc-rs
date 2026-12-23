@@ -4,10 +4,10 @@
 
 | 子系统 | 当前实现和范围 | 验证重点 |
 | --- | --- | --- |
-| 刀路预览 | Rust 存储、坐标变换、范围、路程、三轴绘制与缓存已接入，保留 Python 和 C++ 接口 | Debian 仿真、复杂几何、选取、异步切换和首帧延迟 |
-| 运动控制 | USPACE motmod 使用 Rust 执行关节命令更新、Cubic 和 SimpleTp | 逐周期比较、软件回环、实时最坏执行时间 |
+| 刀路预览 | Rust 存储、坐标变换、圆弧离散、范围、路程、九轴绘制、停顿与选取高亮已接入 | 真实解释器、Mesa 离屏对照及 Xvfb 中的 AXIS 文件切换和点击选取通过 |
+| 运动控制 | 默认 USPACE motmod 的命令处理、关节指令、主轴控制和伺服输出计算由 Rust 执行，C 对接模块和 HAL 接口 | 离线对照、三轴回环和 AUTO 仿真已通过，实时最坏执行时间待测 |
 | 轨迹规划 | 已离线验证队列、插补、换段、抛物线混合、XYZ 过渡段自动入队、可选逐轴约束、短直线合并、有界前瞻、反向历史回退、主轴等待与同步、攻丝、同步 IO 和主循环 | Rust 队列、过渡参数、裁剪、插补、非同步段的单周期速度及抛物线混合速度计算已通过独立 tpmod 和无界面 G 代码仿真，待验证更多刀路及实时性 |
-| 运动学及回零 | 待移植其余 kinematics、motion、homing | 多轴同步、限位、回零与中断 |
+| 运动学及回零 | 运动学模块和 homemod 通过 C 接口与运动控制交互 | 多轴同步、限位、回零与中断 |
 | 解释器 | 预览桥增加批量接口，RS274NGC 语义仍由 C++ 实现 | 官方解释器测试、模态状态、宏、参数文件、刀补和重映射 |
 | 任务、IO、通信 | 待移植 task、iotask、tooldata、INI、NML | 状态机、命令序号、错误传播和 ABI |
 | RTAPI、HAL 和驱动 | 待移植实时层、组件、HostMot2、hm2_eth 等 | 线程周期、共享内存、引脚与参数、看门狗、断连 |
@@ -19,14 +19,26 @@
 
 ```sh
 cargo test --locked --offline --manifest-path src/Cargo.toml
-python3 src/rust/motion/compare.py
-python3 src/rust/planner/compare.py
 ```
 
-对照程序将同一个 C 测试入口分别链接到仓库原版算法和 Rust 目标文件。两个版本共用 simple_tp.h 和 cubic.h。离线编译用系统数学库代替 RTAPI 数学头，未调用 HAL。每个周期比较位置指令、速度、位置、活动标志、样条系数、位置与一至三阶导数等。测试覆盖 50000 个周期，包括变周期、变限速、停用、反向、队列耗尽、偏移和清空。
+可选的 C 对照测试需要完整 Git 历史中的旧版本。以下命令把参考文件提取到临时目录，常规构建无需此步骤。
+
+```sh
+ref=$(mktemp -d)
+git archive 90dfb71701bf30732e52ad75d0a4df07f584f6b6 src/emc/tp src/emc/kinematics/cubic.c src/emc/motion/simple_tp.c src/emc/motion/control.c | tar -x -C "$ref"
+export LINUXCNC_REFERENCE_SRC="$ref/src"
+sh src/rust/test-debian12.sh
+sh src/rust/planner/tpmod/test.sh
+```
+
+对照程序将同一个 C 测试入口分别链接到历史版本的算法和 Rust 目标文件。两个版本共用 simple_tp.h 和 cubic.h。离线编译用系统数学库代替 RTAPI 数学头，未调用 HAL。每个周期比较位置指令、速度、位置、活动标志、样条系数、位置与一至三阶导数等。测试覆盖 50000 个周期，包括变周期、变限速、停用、反向、队列耗尽、偏移和清空。
 
 SimpleTp 处理自由关节、轴点动和外部偏置的单轴运动，Cubic 把轨迹点转换成关节位置、速度和加速度。USPACE 的常规 `motmod.so` 链接 Rust Cubic 和 SimpleTp，沿用原有 C 结构体布局和运动控制调用接口。
 自由关节点动、协调运动和轴点动的关节位置、速度与加速度指令更新，也由 Rust 执行。逆运动学计算通过 C 接口调用。Rust 将整组关节目标校验后再写入插补器，并在输出阶段判定关节软限位。Rust 也计算关节位置反馈、跟随误差、丝杠补偿和反向间隙滤波。离线对照涵盖 8,000 个反馈与补偿周期。 关节故障锁存、使能与模式切换、探针状态机和关节手轮也已由 Rust 执行。 轴点动与外部偏置、进给倍率、全局故障、伺服周期调度，以及命令确认和常用运行控制也已接入 Rust。
+
+常规 `motmod.so` 由 Rust 校验直线、圆弧、探测和刚性攻丝命令是否可以入队，并处理入队结果。被忽略的零长度进给会保留待处理的主轴到速等待。轨迹规划器入口、外部运动学和 HAL 读取通过 C 接口调用。
+
+单关节点动、主轴命令与索引握手、丝杠补偿表录入、各运动模式的关节指令调度以及电机输出和关节状态计算也已接入默认构建。软件回环用同一组命令检查 C 对照和 Rust 模块，包括主轴反向限速、增减速、定向、制动，以及拒绝越界轨迹和已触发的探测命令。
 
 ## 多轴规划的离线验证
 
@@ -75,11 +87,11 @@ ABI 已升至 2。请使用本次的头文件重新编译调用方。初始化�
 - `gap_cycles` 默认 4，设为 0 可关闭合并。若裁剪后直线按规划速度通过所需时间短于阈值，就把余长并入过渡弧的直线部分。带同步 IO、等待到速或已与前段混合的直线保留独立记录。
 - `depth` 默认 50，可设 1 至 256。成功入队后从队尾逐对回算，遇到执行中或同步段停止。使用固定大小的临时记录。该流程尚未验证与上游所有在线规划行为一致。
 
-在仓库根目录运行 `sh src/rust/test-debian12.sh`。默认输出 `src/target/liblinuxcnc_planner_sim.a`，可用 CARGO_TARGET_DIR 指定输出目录。Windows 离线验证已通过 14 项 Rust 单元测试、50,000 周期运动对照、规划器 C/Rust 对照及 15 组接口场景。接口场景单独检查四种线弧组合、容量不足回滚、暂停恢复、IO、轴限、短段、活动段保护和跨环形队列边界的前瞻。新增的自动规划策略由场景断言验证。Debian 12 增加第 16 组场景，从每毫秒的 X 位置差分检查直线加减速、暂停和恢复时的速度与加速度上限。
+在仓库根目录运行 `sh src/rust/test-debian12.sh`。默认只运行 Rust 单元测试。设置 `LINUXCNC_REFERENCE_SRC` 后另行对照历史版本。
 
 ## LinuxCNC 2.9.10 独立 tpmod 对照
 
-在仓库根目录运行 `sh src/rust/planner/tpmod/test.sh`。需要 GCC、binutils、Rust 和常用 Linux 命令行工具。脚本使用仓库的 2.9.10 源码和头文件，按 USPACE 的导出记录生成符号表。通过后，两个模块位于 `src/target/tpmod-sim/{c,rust}/tpmod.so`，可用 CARGO_TARGET_DIR 更改输出根目录。
+按上文设置 `LINUXCNC_REFERENCE_SRC` 后，在仓库根目录运行 `sh src/rust/planner/tpmod/test.sh`。需要 GCC、binutils、Rust 和常用 Linux 命令行工具。脚本使用仓库的 2.9.10 源码和头文件，按 USPACE 的导出记录生成符号表。通过后，两个模块位于 `src/target/tpmod-sim/{c,rust}/tpmod.so`，可用 CARGO_TARGET_DIR 更改输出根目录。
 
 - C 基线使用 tcq.c、tc.c 和 blendmath.c 的 C 路径。实验版通过 [build-core.sh](planner/tpmod/build-core.sh) 从 Rust 规划器中只保留所需入口和依赖，避免与 C 的 posemath 同名符号冲突。[wrap-blends.sh](planner/tpmod/wrap-blends.sh) 在合并目标文件时重定向过渡几何调用，并检查 Rust 入口的引用。
 - Rust 负责过渡容差、半径与速度计算、短段合并判定，以及直线接圆弧、圆弧接直线、圆弧接圆弧的过渡圆心和两侧裁剪量。直线以长度裁剪，圆弧以弧度裁剪。pmCartLineStretch 和 pmCircleStretch 也使用 Rust。适配器只读取该组合实际初始化的几何字段。
@@ -148,7 +160,7 @@ sh src/rust/planner/motmod/test.sh "$rip" motion
 sh src/rust/planner/motmod/test.sh "$rip" gcode
 ```
 
-- 两个入口依次运行 C 和 Rust 版本。常规 USPACE 构建的 `rust-planner` 目标生成 `tpmod_rust.so`，加载前比较导出名称和逐周期轨迹。常规 `motmod.so` 包含 Rust 三次插补和 SimpleTp。私有 `queue.mk` 构建 C 对照模块，测试仅在 C 对照运行期间临时替换私有目录中的 `motmod.so`，退出时还原。修改 Rust 与适配器后可直接复测。修改 LinuxCNC 的 C 源码、头文件或 Makefile 后需同步快照。
+- 两个入口均使用当前构建的 `tpmod_rust.so` 和 `motmod.so`。
 - 仿真使用独立的 HAL 与运动共享内存键和本地 RTAPI 套接字。loopback.hal 仅加载 trivkins、tpmod、homemod、motmod，将三个关节的 motor-pos-cmd 接回 motor-pos-fb，伺服周期为 1 ms。直连驱动和 G 代码任务层分开运行，避免同时写入运动命令。
 - motion 从运动接口验证直线、同步数字输出、暂停保持、恢复、四分之一圆、运动中止和队列清空。仿真使用 1 ms 轨迹和伺服周期。直线加速和匀速时，使用四个连续轨迹点复算插补位置、速度和加速度，并核对关节输出。规划器到位后再等待 5 个周期，检查关节指令、回环反馈和零速度、零加速度。另验证协调运动与轴点动切换、自由关节点动的反向、限速、中止保持和回零位。
 - gcode 使用本次构建的 io、milltask 和 Python linuxcnc 模块。sim.nml 仅配置本地共享内存。每次创建临时工具表和参数目录，执行虚拟回零和 [path.ngc](planner/motmod/path.ngc)，检查直线、圆弧和 Z 轴运动。两版均到达 (0.5, 0.1, 0.15) mm。继续运行 [corners.ngc](planner/motmod/corners.ngc)，在 G64 P0.002 Q0 下检查 32 段 0.02 mm 短线、DOUT0 的 0 → 1 → 0 变化和 XYZ 终点 (0.82, 0.42, 0.15) mm。接着运行 [mixed.ngc](planner/motmod/mixed.ngc)，按顺序检查 G3 正向与 G2 返回的九个位置，核对实际反馈回到起点。随后运行 [helix.ngc](planner/motmod/helix.ngc)，检查 G2 整圆和 G3 双圈螺旋的有符号扫角及反馈终点。最后执行 [abort.ngc](planner/motmod/abort.ngc)，在首段运动中中止，检查队列清空、停止位置和下一段的 M62 未使输出置位。Python 客户端先退出，随后停止 milltask 和 io，由缓冲区所有者回收本地 NML 资源。

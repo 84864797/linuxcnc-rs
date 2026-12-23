@@ -74,11 +74,22 @@
 #define ABS(x) (((x) < 0) ? -(x) : (x))
 
 // Mark strings for translation, but defer translation to userspace
+#include "spindle_rust.h"
+extern int motion_config_count(int, int, int);
+extern double motion_config_override(double);
+extern unsigned char motion_config_enable(unsigned char, unsigned char, int);
+extern void motion_config_ferror(double *, double);
+extern unsigned int motion_config_limit_override(EMCMOT_JOINT_FLAG *, unsigned int, int);
+extern int motion_comp_append(emcmot_comp_t *, double, double, double);
+
 #define _(s) (s)
 
 extern int motion_num_spindles;
 
 static int rehomeAll;
+
+extern int motion_joint_hard_limit(EMCMOT_JOINT_FLAG);
+extern int motion_joint_endpoint(EMCMOT_JOINT_FLAG, double, double, double);
 
 /* limits_ok() returns 1 if none of the hard limits are set,
    0 if any are set. Called on a linear and circular move. */
@@ -90,67 +101,25 @@ STATIC int limits_ok(void)
     for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
 	/* point to joint data */
 	joint = &joints[joint_num];
-	if (!GET_JOINT_ACTIVE_FLAG(joint)) {
-	    /* if joint is not active, don't even look at its limits */
-	    continue;
-	}
-
-	if (GET_JOINT_PHL_FLAG(joint) || GET_JOINT_NHL_FLAG(joint)) {
-	    return 0;
-	}
+        if (motion_joint_hard_limit(joint->flag)) {
+            return 0;
+        }
     }
 
     return 1;
 }
 
-/* check the value of the joint and velocity against current position,
-   returning 1 (okay) if the request is to jog off the limit, 0 (bad)
-   if the request is to jog further past a limit. */
-STATIC int joint_jog_ok(int joint_num, double vel)
-{
-    emcmot_joint_t *joint;
-    int neg_limit_override, pos_limit_override;
 
-    /* point to joint data */
-    joint = &joints[joint_num];
-    /* are any limits for this joint overridden? */
-    neg_limit_override = emcmotStatus->overrideLimitMask & ( 1 << (joint_num*2));
-    pos_limit_override = emcmotStatus->overrideLimitMask & ( 2 << (joint_num*2));
-    if ( neg_limit_override && pos_limit_override ) {
-	/* both limits have been overridden at the same time.  This
-	   happens only when they both share an input, but means it
-	   is impossible to know which direction is safe to move.  So
-	   we skip the following tests... */
-	return 1;
-    }
-    if (joint_num < 0 || joint_num >= ALL_JOINTS) {
-	reportError(_("Can't jog invalid joint number %d."), joint_num);
-	return 0;
-    }
-    if (vel > 0.0 && GET_JOINT_PHL_FLAG(joint)) {
-	reportError(_("Can't jog joint %d further past max hard limit."),
-	    joint_num);
-	return 0;
-    }
-    if (vel < 0.0 && GET_JOINT_NHL_FLAG(joint)) {
-	reportError(_("Can't jog joint %d further past min hard limit."),
-	    joint_num);
-	return 0;
-    }
-    refresh_jog_limits(joint,joint_num);
-    if ( vel > 0.0 && (joint->pos_cmd > joint->max_jog_limit) ) {
-	reportError(_("Can't jog joint %d further past max soft limit."),
-	    joint_num);
-	return 0;
-    }
-    if ( vel < 0.0 && (joint->pos_cmd < joint->min_jog_limit) ) {
-	reportError(_("Can't jog joint %d further past min soft limit."),
-	    joint_num);
-	return 0;
-    }
-    /* okay to jog */
-    return 1;
-}
+typedef struct { double min, max; } RustJogLimits;
+typedef struct {
+    double velocity, offset, acceleration, position;
+    RustJogLimits limits;
+    int kind, wheel_active, requires_unlock, both_limits_overridden;
+} RustJogRequest;
+
+extern RustJogLimits motion_jog_limits(double, double, double, int);
+extern int motion_joint_jog(simple_tp_t *, EMCMOT_JOINT_FLAG *, int *, const RustJogRequest *);
+extern void motion_joint_jog_abort(simple_tp_t *, EMCMOT_JOINT_FLAG *, int *, int *);
 
 /* Jogs limits change, based on whether the machine is homed or
    or not.  If not homed, the limits are relative to the current
@@ -161,28 +130,10 @@ STATIC int joint_jog_ok(int joint_num, double vel)
 */
 void refresh_jog_limits(emcmot_joint_t *joint, int joint_num)
 {
-    double range;
-
-    if (get_homed(joint_num) ) {
-	/* if homed, set jog limits using soft limits */
-	joint->max_jog_limit = joint->max_pos_limit;
-	joint->min_jog_limit = joint->min_pos_limit;
-    } else {
-	/* not homed, set limits based on current position */
-	range = joint->max_pos_limit - joint->min_pos_limit;
-	joint->max_jog_limit = joint->pos_fb + range;
-	joint->min_jog_limit = joint->pos_fb - range;
-    }
-}
-
-void apply_spindle_limits(spindle_status_t *s){
-    if (s->speed > 0) {
-        if (s->speed > s->max_pos_speed) s->speed = s->max_pos_speed;
-        if (s->speed < s->min_pos_speed) s->speed = s->min_pos_speed;
-    } else if (s->speed < 0) {
-        if (s->speed < s->min_neg_speed) s->speed = s->min_neg_speed;
-        if (s->speed > s->max_neg_speed) s->speed = s->max_neg_speed;
-    }
+    RustJogLimits limits = motion_jog_limits(
+        joint->min_pos_limit, joint->max_pos_limit, joint->pos_fb, get_homed(joint_num));
+    joint->min_jog_limit = limits.min;
+    joint->max_jog_limit = limits.max;
 }
 
 
@@ -246,28 +197,23 @@ STATIC int inRange(EmcPose pos, int id, char *move_type)
 	/* point to joint data */
 	joint = &joints[joint_num];
 
-	if (!GET_JOINT_ACTIVE_FLAG(joint)) {
-	    /* if joint is not active, don't even look at its limits */
-	    continue;
-	}
-	if(!isfinite(joint_pos[joint_num]))
-	{
-	    reportError(_("%s move on line %d gave non-finite joint location on joint %d"),
-		    move_type, id, joint_num);
-	    in_range = 0;
-	    continue;
-	}
-	if (joint_pos[joint_num] > joint->max_pos_limit) {
+        int violations = motion_joint_endpoint(joint->flag, joint_pos[joint_num],
+                joint->min_pos_limit, joint->max_pos_limit);
+        if (violations) {
             in_range = 0;
-	    reportError(_("%s move on line %d would exceed joint %d's positive limit"),
-			move_type, id, joint_num);
         }
-
-        if (joint_pos[joint_num] < joint->min_pos_limit) {
-	    in_range = 0;
-	    reportError(_("%s move on line %d would exceed joint %d's negative limit"),
-			move_type, id, joint_num);
-	}
+        if (violations & 4) {
+            reportError(_("%s move on line %d gave non-finite joint location on joint %d"),
+                    move_type, id, joint_num);
+        }
+        if (violations & 1) {
+            reportError(_("%s move on line %d would exceed joint %d's positive limit"),
+                    move_type, id, joint_num);
+        }
+        if (violations & 2) {
+            reportError(_("%s move on line %d would exceed joint %d's negative limit"),
+                    move_type, id, joint_num);
+        }
     }
     return in_range;
 }
@@ -361,21 +307,6 @@ void emcmotAioWrite(int index, double value)
     }
 }
 
-STATIC int is_feed_type(int motion_type)
-{
-    switch(motion_type) {
-    case EMC_MOTION_TYPE_ARC:
-    case EMC_MOTION_TYPE_FEED:
-    case EMC_MOTION_TYPE_PROBING:
-        return 1;
-    default:
-        rtapi_print_msg(RTAPI_MSG_ERR, "Internal error: unhandled motion type %d\n", motion_type);
-    case EMC_MOTION_TYPE_TOOLCHANGE:
-    case EMC_MOTION_TYPE_TRAVERSE:
-    case EMC_MOTION_TYPE_INDEXROTARY:
-        return 0;
-    }
-}
 
 
 /*
@@ -384,7 +315,6 @@ STATIC int is_feed_type(int motion_type)
 
   This function runs with the emcmotCommand struct locked.
   */
-#ifdef MOTMOD_RUST_JOINTS
 typedef struct {
     unsigned char *status_head, *status_tail;
     const unsigned char *config_head;
@@ -491,16 +421,205 @@ static void command_run(cmd_code_t code)
         reportError(_("MOTION: can't STEP while already executing"));
     }
 }
-#endif
+
+enum { MOVE_LINE, MOVE_CIRCLE, MOVE_PROBE, MOVE_RIGID_TAP };
+typedef struct {
+    EMCMOT_MOTION_FLAG *flags;
+    cmd_status_t *command_status;
+    int *at_speed, *probing;
+    unsigned char *probe_type;
+    int *rehome_all;
+} RustMoveState;
+
+typedef struct {
+    int kind, motion_type, spindle;
+    unsigned char probe_type;
+} RustMoveRequest;
+
+typedef struct {
+    int (*in_range)(int);
+    int (*hard_limits_ok)(void);
+    int (*probe_pin)(void);
+    int (*css)(int);
+    int (*enqueue)(int, int);
+    void (*abort)(void);
+    void (*report)(int, int, int);
+} RustMoveOps;
+
+_Static_assert(EMCMOT_COMMAND_INVALID_COMMAND == 2 && EMCMOT_COMMAND_INVALID_PARAMS == 3
+        && EMCMOT_COMMAND_BAD_EXEC == 4 && EMC_MOTION_TYPE_FEED == 2
+        && EMC_MOTION_TYPE_ARC == 3 && EMC_MOTION_TYPE_PROBING == 5, "Rust move command values");
+_Static_assert(EMCMOT_MOTION_ENABLE_BIT == 0x0001 && EMCMOT_MOTION_COORD_BIT == 0x0004
+        && EMCMOT_MOTION_ERROR_BIT == 0x0008 && EMCMOT_JOINT_ACTIVE_BIT == 0x0002
+        && EMCMOT_JOINT_MAX_HARD_LIMIT_BIT == 0x0010 && EMCMOT_JOINT_MIN_HARD_LIMIT_BIT == 0x0020,
+        "Rust move status flags");
+extern void motion_admit_move(const RustMoveState *, const RustMoveRequest *, const RustMoveOps *);
+
+static int move_in_range(int kind)
+{
+    static char *const labels[] = {"Linear", "Circular", "Probe", "Rigid tap"};
+    return inRange(emcmotCommand->pos, emcmotCommand->id, labels[kind]);
+}
+
+static int move_probe_pin(void) { return *emcmot_hal_data->probe_input; }
+
+static int move_css(int spindle)
+{
+    return spindle >= 0 && spindle < emcmotConfig->numSpindles
+        && emcmotStatus->spindle_status[spindle].css_factor != 0.;
+}
+
+static int move_enqueue(int kind, int wait)
+{
+    TP_STRUCT *tp = &emcmotInternal->coord_tp;
+    const emcmot_command_t *cmd = emcmotCommand;
+    unsigned char enables = emcmotStatus->enables_new;
+    tpSetId(tp, cmd->id);
+    switch (kind) {
+    case MOVE_CIRCLE:
+        return tpAddCircle(tp, cmd->pos, cmd->center, cmd->normal, cmd->turn,
+                cmd->motion_type, cmd->vel, cmd->ini_maxvel, cmd->acc, enables, wait, cmd->tag);
+    case MOVE_RIGID_TAP:
+        return tpAddRigidTap(tp, cmd->pos, cmd->vel, cmd->ini_maxvel, cmd->acc, enables,
+                cmd->scale, cmd->tag);
+    default:
+        return tpAddLine(tp, cmd->pos, cmd->motion_type, cmd->vel, cmd->ini_maxvel, cmd->acc,
+                enables, wait, kind == MOVE_PROBE ? -1 : cmd->turn, cmd->tag);
+    }
+}
+
+static void move_report(int kind, int reason, int detail)
+{
+    static const char *const labels[] = {"linear", "circular", "probe", "rigid tap"};
+    const char *move = labels[kind];
+    switch (reason) {
+    case 1: reportError(_("need to be enabled, in coord mode for %s move"), move); break;
+    case 2:
+        if (kind == MOVE_LINE) reportError(_("invalid params in linear command"));
+        break;
+    case 3: reportError(_("can't do %s move with limits exceeded"), move); break;
+    case 4: reportError(_("Probe is already tripped when starting G38.2 or G38.3 move")); break;
+    case 5: reportError(_("Probe is already clear when starting G38.4 or G38.5 move")); break;
+    case 6:
+        if (kind == MOVE_PROBE) {
+            reportError(_("can't add probe move"));
+        } else {
+            reportError(_("can't add %s move at line %d, error code %d"),
+                    move, emcmotCommand->id, detail);
+        }
+        break;
+    }
+}
+
+static void command_admit_move(int kind)
+{
+    static const RustMoveOps ops = {
+        .in_range = move_in_range,
+        .hard_limits_ok = limits_ok,
+        .probe_pin = move_probe_pin,
+        .css = move_css,
+        .enqueue = move_enqueue,
+        .abort = command_abort_trajectory,
+        .report = move_report,
+    };
+    RustMoveState state = {
+        .flags = &emcmotStatus->motionFlag,
+        .command_status = &emcmotStatus->commandStatus,
+        .at_speed = &emcmotStatus->atspeed_next_feed,
+        .probing = &emcmotStatus->probing,
+        .probe_type = &emcmotStatus->probe_type,
+        .rehome_all = &rehomeAll,
+    };
+    const RustMoveRequest request = {
+        .kind = kind,
+        .motion_type = emcmotCommand->motion_type,
+        .spindle = emcmotCommand->spindle,
+        .probe_type = emcmotCommand->probe_type,
+    };
+    motion_admit_move(&state, &request, &ops);
+}
+
+static void command_joint_jog(emcmot_joint_t *joint, int joint_num, int kind)
+{
+    refresh_jog_limits(joint, joint_num);
+    unsigned int mask = 3u << (2 * joint_num);
+    const RustJogRequest request = {
+        .velocity = emcmotCommand->vel,
+        .offset = emcmotCommand->offset,
+        .acceleration = joint->acc_limit,
+        .position = joint->pos_cmd,
+        .limits = {joint->min_jog_limit, joint->max_jog_limit},
+        .kind = kind,
+        .wheel_active = joint->wheel_jjog_active,
+        .requires_unlock = get_home_needs_unlock_first(joint_num),
+        .both_limits_overridden = (emcmotStatus->overrideLimitMask & mask) == mask,
+    };
+    int result = motion_joint_jog(&joint->free_tp, &joint->flag, &joint->kb_jjog_active, &request);
+    switch (result) {
+    case 1:
+        if (kind != 2) axis_jog_abort_all(0);
+        clearHomes(joint_num);
+        break;
+    case 2: reportError(_("Can't jog locking joint_num=%d"), joint_num); break;
+    case 3: reportError(_("Invalid jog velocity or position for joint %d"), joint_num); break;
+    case 4: reportError(_("Can't jog joint %d further past max hard limit."), joint_num); break;
+    case 5: reportError(_("Can't jog joint %d further past min hard limit."), joint_num); break;
+    case 6: reportError(_("Can't jog joint %d further past max soft limit."), joint_num); break;
+    case 7: reportError(_("Can't jog joint %d further past min soft limit."), joint_num); break;
+    }
+}
+
+static void command_spindle(int action)
+{
+    int selected = emcmotCommand->spindle;
+    int broadcast = action != SPINDLE_CONFIG && action != SPINDLE_OVERRIDE && selected == -1;
+    if (!broadcast && (selected < 0 || selected >= emcmotConfig->numSpindles)) {
+        reportError(_("Invalid spindle number %d"), selected);
+        emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND;
+        return;
+    }
+    const RustSpindleCommand command = {
+        .action = action,
+        .speed = emcmotCommand->vel,
+        .css_factor = emcmotCommand->ini_maxvel,
+        .xoffset = emcmotCommand->acc,
+        .state = emcmotCommand->state,
+        .max_positive = emcmotCommand->maxLimit,
+        .min_positive = emcmotCommand->min_pos_speed,
+        .max_negative = emcmotCommand->max_neg_speed,
+        .min_negative = emcmotCommand->minLimit,
+        .home_search_velocity = emcmotCommand->search_vel,
+        .home_sequence = emcmotCommand->home_sequence,
+        .increment = emcmotCommand->offset,
+        .scale = emcmotCommand->scale,
+    };
+    int first = broadcast ? 0 : selected;
+    int end = broadcast ? motion_num_spindles : selected + 1;
+    if (action == SPINDLE_ORIENT && end > emcmotConfig->numSpindles) {
+        end = emcmotConfig->numSpindles;
+    }
+    for (int n = first; n < end; ++n) {
+        motion_spindle_command(&emcmotStatus->spindle_status[n], &command);
+        if (action == SPINDLE_START || action == SPINDLE_STOP) {
+            *emcmot_hal_data->spindle[n].spindle_locked = 0;
+            *emcmot_hal_data->spindle[n].spindle_orient = 0;
+        } else if (action == SPINDLE_ORIENT) {
+            *emcmot_hal_data->spindle[n].spindle_on = 0;
+            *emcmot_hal_data->spindle[n].spindle_orient_angle = emcmotCommand->orientation;
+            *emcmot_hal_data->spindle[n].spindle_orient_mode = emcmotCommand->mode;
+            *emcmot_hal_data->spindle[n].spindle_locked = 0;
+            *emcmot_hal_data->spindle[n].spindle_orient = 1;
+        }
+    }
+    if (action == SPINDLE_START) {
+        emcmotStatus->atspeed_next_feed = emcmotCommand->wait_for_spindle_at_speed;
+    }
+}
 
 static int dispatch_motion_command(void *arg, long servo_period)
 {
-    int joint_num, spindle_num;
-    int n,s0,s1;
+    int joint_num;
     emcmot_joint_t *joint;
-    double tmp1;
-    emcmot_comp_entry_t *comp_entry;
-    char issue_atspeed = 0;
     int abort = 0;
     char* emsg = "";
 
@@ -590,47 +709,7 @@ static int dispatch_motion_command(void *arg, long servo_period)
         }
 	switch (emcmotCommand->command) {
 	case EMCMOT_ABORT:
-#ifdef MOTMOD_RUST_JOINTS
             command_run(emcmotCommand->command);
-#else
-	    /* abort motion */
-	    /* can happen at any time */
-	    /* this command attempts to stop all machine motion. it looks at
-	       the current mode and acts accordingly, if in teleop mode, it
-	       sets the desired velocities to zero, if in coordinated mode,
-	       it calls the traj planner abort function (don't know what that
-	       does yet), and if in free mode, it disables the free mode traj
-	       planners which stops joint motion */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "ABORT");
-	    rtapi_print_msg(RTAPI_MSG_DBG, " %d", joint_num);
-	    /* check for coord or free space motion active */
-	    if (GET_MOTION_TELEOP_FLAG()) {
-                axis_jog_abort_all(0);
-	    } else if (GET_MOTION_COORD_FLAG()) {
-		tpAbort(&emcmotInternal->coord_tp);
-	    } else {
-		for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-		    /* point to joint struct */
-		    joint = &joints[joint_num];
-		    /* tell joint planner to stop */
-		    joint->free_tp.enable = 0;
-		    /* stop homing if in progress */
-		    if ( ! get_home_is_idle(joint_num)) {
-			do_cancel_homing(joint_num);
-		    }
-		}
-	    }
-            SET_MOTION_ERROR_FLAG(0);
-	    /* clear joint errors (regardless of mode) */
-	    for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-		/* point to joint struct */
-		joint = &joints[joint_num];
-		/* update status flags */
-		SET_JOINT_ERROR_FLAG(joint, 0);
-		SET_JOINT_FAULT_FLAG(joint, 0);
-	    }
-	    emcmotStatus->paused = 0;
-#endif
 	    break;
 
 	case EMCMOT_JOG_ABORT:
@@ -643,60 +722,18 @@ static int dispatch_motion_command(void *arg, long servo_period)
 	        }
 	    } else {
 	        if (joint == 0) { break; }
-	        /* tell joint planner to stop */
-	        joint->free_tp.enable    = 0;
-	        joint->kb_jjog_active    = 0;
-	        joint->wheel_jjog_active = 0;
-	        /* stop homing if in progress */
-	        if ( !get_home_is_idle(joint_num) ) {
-	            do_cancel_homing(joint_num);
-	        }
-	        /* update status flags */
-	        SET_JOINT_ERROR_FLAG(joint, 0);
+                motion_joint_jog_abort(&joint->free_tp, &joint->flag,
+                        &joint->kb_jjog_active, &joint->wheel_jjog_active);
+                if (!get_home_is_idle(joint_num)) do_cancel_homing(joint_num);
 	    }
 	    break;
 
 	case EMCMOT_FREE:
-#ifdef MOTMOD_RUST_JOINTS
             command_request_mode(emcmotCommand->command);
-#else
-            axis_jog_abort_all(0);
-	    /* change the mode to free mode motion (joint mode) */
-	    /* can be done at any time */
-	    /* this code doesn't actually make the transition, it merely
-	       requests the transition by clearing a couple of flags */
-	    /* reset the emcmotInternal->coordinating flag to defer transition
-	       to controller cycle */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "FREE");
-	    emcmotInternal->coordinating = 0;
-	    emcmotInternal->teleoperating = 0;
-#endif
 	    break;
 
 	case EMCMOT_COORD:
-#ifdef MOTMOD_RUST_JOINTS
             command_request_mode(emcmotCommand->command);
-#else
-	    /* change the mode to coordinated axis motion */
-	    /* can be done at any time */
-	    /* this code doesn't actually make the transition, it merely
-	       tests a condition and then sets a flag requesting the
-	       transition */
-	    /* set the emcmotInternal->coordinating flag to defer transition to
-	       controller cycle */
-
-	    rtapi_print_msg(RTAPI_MSG_DBG, "COORD");
-	    emcmotInternal->coordinating = 1;
-	    emcmotInternal->teleoperating = 0;
-	    if (emcmotConfig->kinType != KINEMATICS_IDENTITY) {
-		if (!get_allhomed()) {
-		    reportError
-			(_("all joints must be homed before going into coordinated mode"));
-		    emcmotInternal->coordinating = 0;
-		    break;
-		}
-	    }
-#endif
 	    break;
 
 	case EMCMOT_TELEOP:
@@ -712,11 +749,7 @@ static int dispatch_motion_command(void *arg, long servo_period)
 	    */
 	    rtapi_print_msg(RTAPI_MSG_DBG, "SET_NUM_JOINTS");
 	    rtapi_print_msg(RTAPI_MSG_DBG, " %d", emcmotCommand->joint);
-	    if (( emcmotCommand->joint <= 0 ) ||
-		( emcmotCommand->joint > EMCMOT_MAX_JOINTS )) {
-		break;
-	    }
-	    ALL_JOINTS = emcmotCommand->joint;
+            ALL_JOINTS = motion_config_count(emcmotCommand->joint, EMCMOT_MAX_JOINTS, ALL_JOINTS);
 	    break;
 
 	case EMCMOT_SET_NUM_SPINDLES:
@@ -727,22 +760,17 @@ static int dispatch_motion_command(void *arg, long servo_period)
 	    */
 	    rtapi_print_msg(RTAPI_MSG_DBG, "SET_NUM_SPINDLES");
 	    rtapi_print_msg(RTAPI_MSG_DBG, " %d", emcmotCommand->spindle);
-	    if (   emcmotCommand->spindle > motion_num_spindles
-	        || emcmotCommand->spindle <= 0
-	        || emcmotCommand->spindle > EMCMOT_MAX_SPINDLES
-	       ) {
-	        reportError("Problem:\n"
-	                    "  motmod configured for %d spindles\n"
-	                    "  but command requests %d spindles\n"
-	                    "  Using: %d spindles",
-	                    motion_num_spindles,
-	                    emcmotCommand->spindle,
-	                    motion_num_spindles
-	                   );
-	        emcmotConfig->numSpindles = motion_num_spindles;
-	    } else {
-	        emcmotConfig->numSpindles = emcmotCommand->spindle;
-	    }
+            {
+            int capacity = motion_num_spindles < EMCMOT_MAX_SPINDLES
+                ? motion_num_spindles : EMCMOT_MAX_SPINDLES;
+            int count = motion_config_count(emcmotCommand->spindle, capacity, 0);
+            if (count == 0) {
+                reportError(_("Requested %d spindles, using the %d configured spindles"),
+                        emcmotCommand->spindle, capacity);
+                count = capacity;
+            }
+            emcmotConfig->numSpindles = count;
+            }
 	    break;
 
 	case EMCMOT_SET_WORLD_HOME:
@@ -789,32 +817,12 @@ static int dispatch_motion_command(void *arg, long servo_period)
 	       end of the next jog */
 	    rtapi_print_msg(RTAPI_MSG_DBG, "OVERRIDE_LIMITS");
 	    rtapi_print_msg(RTAPI_MSG_DBG, " %d", joint_num);
-	    if (joint_num < 0) {
-		/* don't override limits */
-		rtapi_print_msg(RTAPI_MSG_DBG, "override off");
-		emcmotStatus->overrideLimitMask = 0;
-	    } else {
-		rtapi_print_msg(RTAPI_MSG_DBG, "override on");
-		emcmotStatus->overrideLimitMask = 0;
-		for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-		    /* point at joint data */
-		    joint = &joints[joint_num];
-		    /* only override limits that are currently tripped */
-		    if ( GET_JOINT_NHL_FLAG(joint) ) {
-			emcmotStatus->overrideLimitMask |= (1 << (joint_num*2));
-		    }
-		    if ( GET_JOINT_PHL_FLAG(joint) ) {
-			emcmotStatus->overrideLimitMask |= (2 << (joint_num*2));
-		    }
-		}
-	    }
-	    emcmotInternal->overriding = 0;
-	    for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-		/* point at joint data */
-		joint = &joints[joint_num];
-		/* clear joint errors */
-		SET_JOINT_ERROR_FLAG(joint, 0);
-	    }
+            emcmotStatus->overrideLimitMask = 0;
+            emcmotInternal->overriding = 0;
+            for (int j = 0; j < ALL_JOINTS; j++) {
+                emcmotStatus->overrideLimitMask |= motion_config_limit_override(
+                        &joints[j].flag, j, joint_num >= 0);
+            }
 	    break;
 
 	case EMCMOT_SET_JOINT_MOTOR_OFFSET:
@@ -861,235 +869,49 @@ static int dispatch_motion_command(void *arg, long servo_period)
 	    rtapi_print_msg(RTAPI_MSG_DBG, "SET_JOINT_MAX_FERROR");
 	    rtapi_print_msg(RTAPI_MSG_DBG, " %d", joint_num);
 	    emcmot_config_change();
-	    if (joint == 0 || emcmotCommand->maxFerror < 0.0) {
-		break;
-	    }
-	    joint->max_ferror = emcmotCommand->maxFerror;
+            if (joint) motion_config_ferror(&joint->max_ferror, emcmotCommand->maxFerror);
 	    break;
 
 	case EMCMOT_SET_JOINT_MIN_FERROR:
 	    rtapi_print_msg(RTAPI_MSG_DBG, "SET_JOINT_MIN_FERROR");
 	    rtapi_print_msg(RTAPI_MSG_DBG, " %d", joint_num);
 	    emcmot_config_change();
-	    if (joint == 0 || emcmotCommand->minFerror < 0.0) {
-		break;
-	    }
-	    joint->min_ferror = emcmotCommand->minFerror;
+            if (joint) motion_config_ferror(&joint->min_ferror, emcmotCommand->minFerror);
 	    break;
 
-	case EMCMOT_JOG_CONT:
-	    /* do a continuous jog, implemented as an incremental jog to the
-	       limit.  When the user lets go of the button an abort will
-	       stop the jog. */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "JOG_CONT");
-	    rtapi_print_msg(RTAPI_MSG_DBG, " %d", joint_num);
-	    if (!GET_MOTION_ENABLE_FLAG()) {
-		reportError(_("Can't jog joint when not enabled."));
-		SET_JOINT_ERROR_FLAG(joint, 1);
-		break;
-	    }
-            // cannot jog if jog-inhibit is TRUE
-            if (*(emcmot_hal_data->jog_inhibit)){
-                    reportError(_("Cannot jog while jog-inhibit is active."));
+        case EMCMOT_JOG_CONT:
+        case EMCMOT_JOG_INCR:
+        case EMCMOT_JOG_ABS: {
+            int kind = emcmotCommand->command == EMCMOT_JOG_CONT ? 0 :
+                       emcmotCommand->command == EMCMOT_JOG_INCR ? 1 : 2;
+            if (kind == 2 && joint == NULL) break;
+            if (!GET_MOTION_ENABLE_FLAG()) {
+                reportError(_("Can't jog joint when not enabled."));
+                if (joint) { SET_JOINT_ERROR_FLAG(joint, 1); }
                 break;
             }
-	    if ( get_homing_is_active() ) {
-		reportError(_("Can't jog any joints while homing."));
-		SET_JOINT_ERROR_FLAG(joint, 1);
-		break;
-	    }
-            if (!GET_MOTION_TELEOP_FLAG()) {
-	        if (joint->wheel_jjog_active) {
-		    /* can't do two kinds of jog at once */
-		    break;
-	        }
-                if (get_home_needs_unlock_first(joint_num) ) {
-                    reportError("Can't jog locking joint_num=%d",joint_num);
-                    SET_JOINT_ERROR_FLAG(joint, 1);
-                    break;
-                }
-	        /* don't jog further onto limits */
-	        if (!joint_jog_ok(joint_num, emcmotCommand->vel)) {
-		    SET_JOINT_ERROR_FLAG(joint, 1);
-		    break;
-	        }
-	        /* set destination of jog */
-	        refresh_jog_limits(joint,joint_num);
-	        if (emcmotCommand->vel > 0.0) {
-		    joint->free_tp.pos_cmd = joint->max_jog_limit;
-	        } else {
-		    joint->free_tp.pos_cmd = joint->min_jog_limit;
-	        }
-	        /* set velocity of jog */
-	        joint->free_tp.max_vel = fabs(emcmotCommand->vel);
-	        /* use max joint accel */
-	        joint->free_tp.max_acc = joint->acc_limit;
-	        /* lock out other jog sources */
-	        joint->kb_jjog_active = 1;
-	        /* and let it go */
-	        joint->free_tp.enable = 1;
-                axis_jog_abort_all(0);
-	        /*! \todo FIXME - should we really be clearing errors here? */
-	        SET_JOINT_ERROR_FLAG(joint, 0);
-	        /* clear joints homed flag(s) if we don't have forward kins.
-	           Otherwise, a transition into coordinated mode will incorrectly
-	           assume the homed position. Do all if they've all been moved
-	           since homing, otherwise just do this one */
-	        clearHomes(joint_num);
-            } else {
-                // TELEOP  JOG_CONT
-                if (GET_MOTION_ERROR_FLAG()) { break; }
-                for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-                    joint = &joints[joint_num];
-                    if (joint != 0) { joint->free_tp.enable = 0; }
-                }
-                axis_jog_cont(emcmotCommand->axis, emcmotCommand->vel, servo_period);
-            }
-	    break;
-
-	case EMCMOT_JOG_INCR:
-	    /* do an incremental jog */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "JOG_INCR");
-	    rtapi_print_msg(RTAPI_MSG_DBG, " %d", joint_num);
-	    if (!GET_MOTION_ENABLE_FLAG()) {
-		reportError(_("Can't jog joint when not enabled."));
-		SET_JOINT_ERROR_FLAG(joint, 1);
-		break;
-	    }
-            // cannot jog if jog-inhibit is TRUE
-            if (*(emcmot_hal_data->jog_inhibit)){
-                    reportError(_("Cannot jog while jog-inhibit is active."));
+            if (*emcmot_hal_data->jog_inhibit) {
+                reportError(_("Cannot jog while jog-inhibit is active."));
                 break;
             }
-	    if ( get_homing_is_active() ) {
-		reportError(_("Can't jog any joint while homing."));
-		SET_JOINT_ERROR_FLAG(joint, 1);
-		break;
-	    }
-            if (!GET_MOTION_TELEOP_FLAG()) {
-	        if (joint->wheel_jjog_active) {
-		    /* can't do two kinds of jog at once */
-		    break;
-	        }
-                if (get_home_needs_unlock_first(joint_num) ) {
-                    reportError("Can't jog locking joint_num=%d",joint_num);
-                    SET_JOINT_ERROR_FLAG(joint, 1);
-                    break;
-                }
-	        /* don't jog further onto limits */
-	        if (!joint_jog_ok(joint_num, emcmotCommand->vel)) {
-		    SET_JOINT_ERROR_FLAG(joint, 1);
-		    break;
-	        }
-	        /* set target position for jog */
-	        if (emcmotCommand->vel > 0.0) {
-		    tmp1 = joint->free_tp.pos_cmd + emcmotCommand->offset;
-	        } else {
-		    tmp1 = joint->free_tp.pos_cmd - emcmotCommand->offset;
-	        }
-	        /* don't jog past limits */
-	        refresh_jog_limits(joint,joint_num);
-	        if (tmp1 > joint->max_jog_limit) {
-		    break;
-	        }
-	        if (tmp1 < joint->min_jog_limit) {
-		    break;
-	        }
-	        /* set target position */
-	        joint->free_tp.pos_cmd = tmp1;
-	        /* set velocity of jog */
-	        joint->free_tp.max_vel = fabs(emcmotCommand->vel);
-	        /* use max joint accel */
-	        joint->free_tp.max_acc = joint->acc_limit;
-	        /* lock out other jog sources */
-	        joint->kb_jjog_active = 1;
-	        /* and let it go */
-	        joint->free_tp.enable = 1;
-                axis_jog_abort_all(0);
-	        SET_JOINT_ERROR_FLAG(joint, 0);
-	        /* clear joint homed flag(s) if we don't have forward kins.
-	           Otherwise, a transition into coordinated mode will incorrectly
-	           assume the homed position. Do all if they've all been moved
-	           since homing, otherwise just do this one */
-	        clearHomes(joint_num);
-            } else {
-                // TELEOP JOG_INCR
-                if (GET_MOTION_ERROR_FLAG()) { break; }
-                axis_jog_incr(emcmotCommand->axis, emcmotCommand->offset, emcmotCommand->vel, servo_period);
-                for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-                    joint = &joints[joint_num];
-                    if (joint != 0) { joint->free_tp.enable = 0; }
-                }
-            }
-	    break;
-
-	case EMCMOT_JOG_ABS:
-	    /* do an absolute jog */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "JOG_ABS");
-	    rtapi_print_msg(RTAPI_MSG_DBG, " %d", joint_num);
-	    if (joint == 0) {
-		break;
-	    }
-	    if (!GET_MOTION_ENABLE_FLAG()) {
-		reportError(_("Can't jog joint when not enabled."));
-		SET_JOINT_ERROR_FLAG(joint, 1);
-		break;
-	    }
-            // cannot jog if jog-inhibit is TRUE
-            if (*(emcmot_hal_data->jog_inhibit)){
-                    reportError(_("Cannot jog while jog-inhibit is active."));
+            if (get_homing_is_active()) {
+                reportError(_("Can't jog any joints while homing."));
+                if (joint) { SET_JOINT_ERROR_FLAG(joint, 1); }
                 break;
             }
-	    if ( get_homing_is_active() ) {
-		reportError(_("Can't jog any joints while homing."));
-		SET_JOINT_ERROR_FLAG(joint, 1);
-		break;
-	    }
             if (!GET_MOTION_TELEOP_FLAG()) {
-                // FREE JOG_ABS
-                if (joint->wheel_jjog_active) {
-                    /* can't do two kinds of jog at once */
-                    break;
-                }
-                /* don't jog further onto limits */
-                if (!joint_jog_ok(joint_num, emcmotCommand->vel)) {
-                    SET_JOINT_ERROR_FLAG(joint, 1);
-                    break;
-                }
-                /*! \todo FIXME-- use 'goal' instead */
-                joint->free_tp.pos_cmd = emcmotCommand->offset;
-                /* don't jog past limits */
-                refresh_jog_limits(joint,joint_num);
-                if (joint->free_tp.pos_cmd > joint->max_jog_limit) {
-                    joint->free_tp.pos_cmd = joint->max_jog_limit;
-                }
-                if (joint->free_tp.pos_cmd < joint->min_jog_limit) {
-                    joint->free_tp.pos_cmd = joint->min_jog_limit;
-                }
-                /* set velocity of jog */
-                joint->free_tp.max_vel = fabs(emcmotCommand->vel);
-                /* use max joint accel */
-                joint->free_tp.max_acc = joint->acc_limit;
-                /* lock out other jog sources */
-                joint->kb_jjog_active = 1;
-                /* and let it go */
-                joint->free_tp.enable = 1;
-                SET_JOINT_ERROR_FLAG(joint, 0);
-                /* clear joint homed flag(s) if we don't have forward kins.
-                   Otherwise, a transition into coordinated mode will incorrectly
-                   assume the homed position. Do all if they've all been moved
-                   since homing, otherwise just do this one */
-                clearHomes(joint_num);
-            } else {
-                // TELEOP JOG_ABS
-                axis_jog_abs(emcmotCommand->axis, emcmotCommand->offset, emcmotCommand->vel);
-                for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-                   joint = &joints[joint_num];
-                   if (joint != 0) { joint->free_tp.enable = 0; }
-                }
-                return 0;
+                command_joint_jog(joint, joint_num, kind);
+                break;
             }
+            if (kind != 2 && GET_MOTION_ERROR_FLAG()) break;
+            int axis = emcmotCommand->axis;
+            if (kind == 1) axis_jog_incr(axis, emcmotCommand->offset, emcmotCommand->vel, servo_period);
+            if (kind == 2) axis_jog_abs(axis, emcmotCommand->offset, emcmotCommand->vel);
+            for (int j = 0; j < ALL_JOINTS; ++j) joints[j].free_tp.enable = 0;
+            if (kind == 0) axis_jog_cont(axis, emcmotCommand->vel, servo_period);
+            if (kind == 2) return 0;
             break;
+        }
 
 	case EMCMOT_SET_TERM_COND:
 	    /* sets termination condition for motion emcmotInternal->coord_tp */
@@ -1102,128 +924,11 @@ static int dispatch_motion_command(void *arg, long servo_period)
 		break;
 
 	case EMCMOT_SET_LINE:
-	    /* emcmotInternal->coord_tp up a linear move */
-	    /* requires motion enabled, coordinated mode, not on limits */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "SET_LINE");
-	    if (!GET_MOTION_COORD_FLAG() || !GET_MOTION_ENABLE_FLAG()) {
-		reportError(_("need to be enabled, in coord mode for linear move"));
-		emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND;
-		SET_MOTION_ERROR_FLAG(1);
-		break;
-	    } else if (!inRange(emcmotCommand->pos, emcmotCommand->id, "Linear")) {
-		reportError(_("invalid params in linear command"));
-		emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_PARAMS;
-		tpAbort(&emcmotInternal->coord_tp);
-		SET_MOTION_ERROR_FLAG(1);
-		break;
-	    } else if (!limits_ok()) {
-		reportError(_("can't do linear move with limits exceeded"));
-		emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_PARAMS;
-		tpAbort(&emcmotInternal->coord_tp);
-		SET_MOTION_ERROR_FLAG(1);
-		break;
-	    }
-
-		if(emcmotStatus->atspeed_next_feed && is_feed_type(emcmotCommand->motion_type) ) {
-			issue_atspeed = 1;
-			emcmotStatus->atspeed_next_feed = 0;
-		}
-		if(!is_feed_type(emcmotCommand->motion_type) &&
-				emcmotStatus->spindle_status[emcmotCommand->spindle].css_factor) {
-			emcmotStatus->atspeed_next_feed = 1;
-		}
-
-	    /* append it to the emcmotInternal->coord_tp */
-	    tpSetId(&emcmotInternal->coord_tp, emcmotCommand->id);
-	    int res_addline = tpAddLine(&emcmotInternal->coord_tp,
-					emcmotCommand->pos,
-					emcmotCommand->motion_type,
-					emcmotCommand->vel,
-					emcmotCommand->ini_maxvel,
-					emcmotCommand->acc,
-					emcmotStatus->enables_new,
-					issue_atspeed,
-					emcmotCommand->turn,
-					emcmotCommand->tag);
-        //KLUDGE ignore zero length line
-        if (res_addline < 0) {
-            reportError(_("can't add linear move at line %d, error code %d"),
-                    emcmotCommand->id, res_addline);
-            emcmotStatus->commandStatus = EMCMOT_COMMAND_BAD_EXEC;
-            tpAbort(&emcmotInternal->coord_tp);
-            SET_MOTION_ERROR_FLAG(1);
-            break;
-        } else if (res_addline != 0) {
-            //TODO make this hand-shake more explicit
-            //KLUDGE Non fatal error, need to restore state so that the next
-            //line properly handles at_speed
-            if (issue_atspeed) {
-                emcmotStatus->atspeed_next_feed = 1;
-            }
-        } else {
-		SET_MOTION_ERROR_FLAG(0);
-		/* set flag that indicates all joints need rehoming, if any
-		   joint is moved in joint mode, for machines with no forward
-		   kins */
-		rehomeAll = 1;
-	    }
+            command_admit_move(MOVE_LINE);
 	    break;
 
 	case EMCMOT_SET_CIRCLE:
-	    /* emcmotInternal->coord_tp up a circular move */
-	    /* requires coordinated mode, enable on, not on limits */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "SET_CIRCLE");
-	    if (!GET_MOTION_COORD_FLAG() || !GET_MOTION_ENABLE_FLAG()) {
-		reportError(_("need to be enabled, in coord mode for circular move"));
-		emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND;
-		SET_MOTION_ERROR_FLAG(1);
-		break;
-	    } else if (!inRange(emcmotCommand->pos, emcmotCommand->id, "Circular")) {
-		emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_PARAMS;
-		tpAbort(&emcmotInternal->coord_tp);
-		SET_MOTION_ERROR_FLAG(1);
-		break;
-	    } else if (!limits_ok()) {
-		reportError(_("can't do circular move with limits exceeded"));
-		emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_PARAMS;
-		tpAbort(&emcmotInternal->coord_tp);
-		SET_MOTION_ERROR_FLAG(1);
-		break;
-	    }
-            if(emcmotStatus->atspeed_next_feed) {
-                issue_atspeed = 1;
-                emcmotStatus->atspeed_next_feed = 0;
-            }
-	    /* append it to the emcmotInternal->coord_tp */
-	    tpSetId(&emcmotInternal->coord_tp, emcmotCommand->id);
-	    int res_addcircle = tpAddCircle(&emcmotInternal->coord_tp, emcmotCommand->pos,
-                            emcmotCommand->center, emcmotCommand->normal,
-                            emcmotCommand->turn, emcmotCommand->motion_type,
-                            emcmotCommand->vel, emcmotCommand->ini_maxvel,
-                            emcmotCommand->acc, emcmotStatus->enables_new,
-			    issue_atspeed, emcmotCommand->tag);
-        if (res_addcircle < 0) {
-            reportError(_("can't add circular move at line %d, error code %d"),
-                    emcmotCommand->id, res_addcircle);
-		emcmotStatus->commandStatus = EMCMOT_COMMAND_BAD_EXEC;
-		tpAbort(&emcmotInternal->coord_tp);
-		SET_MOTION_ERROR_FLAG(1);
-		break;
-        } else if (res_addcircle != 0) {
-            //FIXME! This is a band-aid for a single issue, but there may be
-            //other consequences of non-fatal errors from AddXXX functions. We
-            //either need to fix the root cause (subtle position error after
-            //homing), or have a full restore here.
-            if (issue_atspeed) {
-                emcmotStatus->atspeed_next_feed = 1;
-            }
-        } else {
-		SET_MOTION_ERROR_FLAG(0);
-		/* set flag that indicates all joints need rehoming, if any
-		   joint is moved in joint mode, for machines with no forward
-		   kins */
-		rehomeAll = 1;
-	    }
+            command_admit_move(MOVE_CIRCLE);
 	    break;
 
 	case EMCMOT_SET_VEL:
@@ -1278,184 +983,77 @@ static int dispatch_motion_command(void *arg, long servo_period)
 	    break;
 
 	case EMCMOT_PAUSE:
-#ifdef MOTMOD_RUST_JOINTS
             command_run(emcmotCommand->command);
-#else
-	    /* pause the motion */
-	    /* can happen at any time */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "PAUSE");
-	    tpPause(&emcmotInternal->coord_tp);
-	    emcmotStatus->paused = 1;
-#endif
 	    break;
 
 	case EMCMOT_REVERSE:
-#ifdef MOTMOD_RUST_JOINTS
             command_run(emcmotCommand->command);
-#else
-	    /* run motion in reverse*/
-	    /* only allowed during a pause */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "REVERSE");
-	    tpSetRunDir(&emcmotInternal->coord_tp, TC_DIR_REVERSE);
-#endif
 	    break;
 
 	case EMCMOT_FORWARD:
-#ifdef MOTMOD_RUST_JOINTS
             command_run(emcmotCommand->command);
-#else
-	    /* run motion in reverse*/
-	    /* only allowed during a pause */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "FORWARD");
-	    tpSetRunDir(&emcmotInternal->coord_tp, TC_DIR_FORWARD);
-#endif
 	    break;
 
 	case EMCMOT_RESUME:
-#ifdef MOTMOD_RUST_JOINTS
             command_run(emcmotCommand->command);
-#else
-	    /* resume paused motion */
-	    /* can happen at any time */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "RESUME");
-	    emcmotStatus->stepping = 0;
-	    tpResume(&emcmotInternal->coord_tp);
-	    emcmotStatus->paused = 0;
-#endif
 	    break;
 
 	case EMCMOT_STEP:
-#ifdef MOTMOD_RUST_JOINTS
             command_run(emcmotCommand->command);
-#else
-	    /* resume paused motion until id changes */
-	    /* can happen at any time */
-            rtapi_print_msg(RTAPI_MSG_DBG, "STEP");
-            if(emcmotStatus->paused) {
-                emcmotInternal->idForStep = emcmotStatus->id;
-                emcmotStatus->stepping = 1;
-                tpResume(&emcmotInternal->coord_tp);
-                emcmotStatus->paused = 1;
-            } else {
-		reportError(_("MOTION: can't STEP while already executing"));
-	    }
-#endif
 	    break;
 
 	case EMCMOT_FEED_SCALE:
 	    /* override speed */
 	    /* can happen at any time */
 	    rtapi_print_msg(RTAPI_MSG_DBG, "FEED SCALE");
-	    if (emcmotCommand->scale < 0.0) {
-		emcmotCommand->scale = 0.0;	/* clamp it */
-	    }
-	    emcmotStatus->feed_scale = emcmotCommand->scale;
+            emcmotStatus->feed_scale = motion_config_override(emcmotCommand->scale);
 	    break;
 
 	case EMCMOT_RAPID_SCALE:
 	    /* override rapids */
 	    /* can happen at any time */
 	    rtapi_print_msg(RTAPI_MSG_DBG, "RAPID SCALE");
-	    if (emcmotCommand->scale < 0.0) {
-		emcmotCommand->scale = 0.0;	/* clamp it */
-	    }
-	    emcmotStatus->rapid_scale = emcmotCommand->scale;
+            emcmotStatus->rapid_scale = motion_config_override(emcmotCommand->scale);
 	    break;
 
 	case EMCMOT_FS_ENABLE:
 	    /* enable/disable overriding speed */
 	    /* can happen at any time */
-	    if ( emcmotCommand->mode != 0 ) {
-		rtapi_print_msg(RTAPI_MSG_DBG, "FEED SCALE: ON");
-		emcmotStatus->enables_new |= FS_ENABLED;
-            } else {
-		rtapi_print_msg(RTAPI_MSG_DBG, "FEED SCALE: OFF");
-		emcmotStatus->enables_new &= ~FS_ENABLED;
-	    }
+            emcmotStatus->enables_new = motion_config_enable(
+                    emcmotStatus->enables_new, FS_ENABLED, emcmotCommand->mode);
 	    break;
 
 	case EMCMOT_FH_ENABLE:
 	    /* enable/disable feed hold */
 	    /* can happen at any time */
-	    if ( emcmotCommand->mode != 0 ) {
-		rtapi_print_msg(RTAPI_MSG_DBG, "FEED HOLD: ENABLED");
-		emcmotStatus->enables_new |= FH_ENABLED;
-            } else {
-		rtapi_print_msg(RTAPI_MSG_DBG, "FEED HOLD: DISABLED");
-		emcmotStatus->enables_new &= ~FH_ENABLED;
-	    }
+            emcmotStatus->enables_new = motion_config_enable(
+                    emcmotStatus->enables_new, FH_ENABLED, emcmotCommand->mode);
 	    break;
 
 	case EMCMOT_SPINDLE_SCALE:
-	    /* override spindle speed */
-	    /* can happen at any time */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "SPINDLE SCALE");
-	    if (emcmotCommand->scale < 0.0) {
-		emcmotCommand->scale = 0.0;	/* clamp it */
-	    }
-	    emcmotStatus->spindle_status[emcmotCommand->spindle].scale = emcmotCommand->scale;
+            command_spindle(SPINDLE_OVERRIDE);
 	    break;
 
 	case EMCMOT_SS_ENABLE:
 	    /* enable/disable overriding spindle speed */
 	    /* can happen at any time */
-	    if ( emcmotCommand->mode != 0 ) {
-		rtapi_print_msg(RTAPI_MSG_DBG, "SPINDLE SCALE: ON");
-		emcmotStatus->enables_new |= SS_ENABLED;
-            } else {
-		rtapi_print_msg(RTAPI_MSG_DBG, "SPINDLE SCALE: OFF");
-		emcmotStatus->enables_new &= ~SS_ENABLED;
-	    }
+            emcmotStatus->enables_new = motion_config_enable(
+                    emcmotStatus->enables_new, SS_ENABLED, emcmotCommand->mode);
 	    break;
 
 	case EMCMOT_AF_ENABLE:
 	    /* enable/disable adaptive feedrate override from HAL pin */
 	    /* can happen at any time */
-	    if ( emcmotCommand->flags != 0 ) {
-		rtapi_print_msg(RTAPI_MSG_DBG, "ADAPTIVE FEED: ON");
-		emcmotStatus->enables_new |= AF_ENABLED;
-            } else {
-		rtapi_print_msg(RTAPI_MSG_DBG, "ADAPTIVE FEED: OFF");
-		emcmotStatus->enables_new &= ~AF_ENABLED;
-	    }
+            emcmotStatus->enables_new = motion_config_enable(
+                    emcmotStatus->enables_new, AF_ENABLED, emcmotCommand->flags);
 	    break;
 
 	case EMCMOT_DISABLE:
-#ifdef MOTMOD_RUST_JOINTS
             command_request_mode(emcmotCommand->command);
-#else
-	    /* go into disable */
-	    /* can happen at any time */
-	    /* reset the emcmotInternal->enabling flag to defer disable until
-	       controller cycle (it *will* be honored) */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "DISABLE");
-	    emcmotInternal->enabling = 0;
-	    if (emcmotConfig->kinType == KINEMATICS_INVERSE_ONLY) {
-		emcmotInternal->teleoperating = 0;
-		emcmotInternal->coordinating = 0;
-	    }
-#endif
 	    break;
 
 	case EMCMOT_ENABLE:
-#ifdef MOTMOD_RUST_JOINTS
             command_request_mode(emcmotCommand->command);
-#else
-	    /* come out of disable */
-	    /* can happen at any time */
-	    /* set the emcmotInternal->enabling flag to defer enable until
-	       controller cycle */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "ENABLE");
-	    if ( *(emcmot_hal_data->enable) == 0 ) {
-		reportError(_("can't enable motion, enable input is false"));
-	    } else {
-		emcmotInternal->enabling = 1;
-		if (emcmotConfig->kinType == KINEMATICS_INVERSE_ONLY) {
-		    emcmotInternal->teleoperating = 0;
-		    emcmotInternal->coordinating = 0;
-		}
-	    }
-#endif
 	    break;
 
 	case EMCMOT_JOINT_ACTIVATE:
@@ -1551,118 +1149,11 @@ static int dispatch_motion_command(void *arg, long servo_period)
 	    break;
 
 	case EMCMOT_PROBE:
-	    /* most of this is taken from EMCMOT_SET_LINE */
-	    /* emcmotInternal->coord_tp up a linear move */
-	    /* requires coordinated mode, enable off, not on limits */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "PROBE");
-	    if (!GET_MOTION_COORD_FLAG() || !GET_MOTION_ENABLE_FLAG()) {
-		reportError(_("need to be enabled, in coord mode for probe move"));
-		emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND;
-		SET_MOTION_ERROR_FLAG(1);
-		break;
-	    } else if (!inRange(emcmotCommand->pos, emcmotCommand->id, "Probe")) {
-		emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_PARAMS;
-		tpAbort(&emcmotInternal->coord_tp);
-		SET_MOTION_ERROR_FLAG(1);
-		break;
-	    } else if (!limits_ok()) {
-		reportError(_("can't do probe move with limits exceeded"));
-		emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_PARAMS;
-		tpAbort(&emcmotInternal->coord_tp);
-		SET_MOTION_ERROR_FLAG(1);
-		break;
-	    } else if (!(emcmotCommand->probe_type & 1)) {
-                // if suppress errors = off...
-
-                int probeval = !!*(emcmot_hal_data->probe_input);
-                int probe_whenclears = !!(emcmotCommand->probe_type & 2);
-
-                if (probeval != probe_whenclears) {
-                    // the probe is already in the state we're seeking.
-                    if(probe_whenclears)
-                        reportError(_("Probe is already clear when starting G38.4 or G38.5 move"));
-                    else
-                        reportError(_("Probe is already tripped when starting G38.2 or G38.3 move"));
-
-                    emcmotStatus->commandStatus = EMCMOT_COMMAND_BAD_EXEC;
-                    tpAbort(&emcmotInternal->coord_tp);
-                    SET_MOTION_ERROR_FLAG(1);
-                    break;
-                }
-            }
-
-	    /* append it to the emcmotInternal->coord_tp */
-	    tpSetId(&emcmotInternal->coord_tp, emcmotCommand->id);
-	    if (-1 == tpAddLine(&emcmotInternal->coord_tp,
-				emcmotCommand->pos,
-				emcmotCommand->motion_type,
-				emcmotCommand->vel,
-				emcmotCommand->ini_maxvel,
-				emcmotCommand->acc,
-				emcmotStatus->enables_new,
-				0,
-				-1,
-				emcmotCommand->tag)) {
-		reportError(_("can't add probe move"));
-		emcmotStatus->commandStatus = EMCMOT_COMMAND_BAD_EXEC;
-		tpAbort(&emcmotInternal->coord_tp);
-		SET_MOTION_ERROR_FLAG(1);
-		break;
-	    } else {
-		emcmotStatus->probing = 1;
-                emcmotStatus->probe_type = emcmotCommand->probe_type;
-		SET_MOTION_ERROR_FLAG(0);
-		/* set flag that indicates all joints need rehoming, if any
-		   joint is moved in joint mode, for machines with no forward
-		   kins */
-		rehomeAll = 1;
-	    }
+            command_admit_move(MOVE_PROBE);
 	    break;
 
 	case EMCMOT_RIGID_TAP:
-	    /* most of this is taken from EMCMOT_SET_LINE */
-	    /* emcmotInternal->coord_tp up a linear move */
-	    /* requires coordinated mode, enable off, not on limits */
-	    rtapi_print_msg(RTAPI_MSG_DBG, "RIGID_TAP");
-	    if (!GET_MOTION_COORD_FLAG() || !GET_MOTION_ENABLE_FLAG()) {
-		reportError(_("need to be enabled, in coord mode for rigid tap move"));
-		emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND;
-		SET_MOTION_ERROR_FLAG(1);
-		break;
-	    } else if (!inRange(emcmotCommand->pos, emcmotCommand->id, "Rigid tap")) {
-		emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_PARAMS;
-		tpAbort(&emcmotInternal->coord_tp);
-		SET_MOTION_ERROR_FLAG(1);
-		break;
-	    } else if (!limits_ok()) {
-		reportError(_("can't do rigid tap move with limits exceeded"));
-		emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_PARAMS;
-		tpAbort(&emcmotInternal->coord_tp);
-		SET_MOTION_ERROR_FLAG(1);
-		break;
-	    }
-
-	    /* append it to the emcmotInternal->tp */
-	    tpSetId(&emcmotInternal->coord_tp, emcmotCommand->id);
-        int res_addtap = tpAddRigidTap(&emcmotInternal->coord_tp,
-                                    emcmotCommand->pos,
-                                    emcmotCommand->vel,
-                                    emcmotCommand->ini_maxvel,
-                                    emcmotCommand->acc,
-                                    emcmotStatus->enables_new,
-                                    emcmotCommand->scale,
-                                    emcmotCommand->tag);
-        // The rigid tap itself consumes the pending spindle at-speed wait.
-        emcmotStatus->atspeed_next_feed = 0;
-        if (res_addtap < 0) {
-            reportError(_("can't add rigid tap move at line %d, error code %d"),
-                    emcmotCommand->id, res_addtap);
-		tpAbort(&emcmotInternal->coord_tp);
-		SET_MOTION_ERROR_FLAG(1);
-		break;
-	    } else {
-		SET_MOTION_ERROR_FLAG(0);
-	    }
+            command_admit_move(MOVE_RIGID_TAP);
 	    break;
 
 	case EMCMOT_SET_DEBUG:
@@ -1692,286 +1183,25 @@ static int dispatch_motion_command(void *arg, long servo_period)
 	    }
 	    break;
 
-    case EMCMOT_SET_SPINDLE_PARAMS:
-	    rtapi_print_msg(RTAPI_MSG_DBG, "SPINDLE_SETUP: spindle %d/%d max_pos %f min_pos %f"
-                "max_neg %f min_neg %f, home: %f, %f, %d\n",
-                        emcmotCommand->spindle, emcmotConfig->numSpindles, emcmotCommand->maxLimit,
-                        emcmotCommand->min_pos_speed, emcmotCommand->max_neg_speed, emcmotCommand->minLimit,
-                        emcmotCommand->search_vel, emcmotCommand->home, emcmotCommand->home_sequence);
-	    spindle_num = emcmotCommand->spindle;
-        if (spindle_num >= emcmotConfig->numSpindles){
-            reportError(_("Attempt to configure non-existent spindle"));
-            emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND;
-            break;
-        }
-        emcmotStatus->spindle_status[spindle_num].max_pos_speed = emcmotCommand->maxLimit;
-        emcmotStatus->spindle_status[spindle_num].min_neg_speed = emcmotCommand->minLimit;
-        emcmotStatus->spindle_status[spindle_num].max_neg_speed = emcmotCommand->max_neg_speed;
-        emcmotStatus->spindle_status[spindle_num].min_pos_speed = emcmotCommand->min_pos_speed;
-        emcmotStatus->spindle_status[spindle_num].home_search_vel = emcmotCommand->search_vel;
-        emcmotStatus->spindle_status[spindle_num].home_sequence = emcmotCommand->home_sequence;
-        emcmotStatus->spindle_status[spindle_num].increment = emcmotCommand->offset;
-
-        break;
-	case EMCMOT_SPINDLE_ON:
-	    rtapi_print_msg(RTAPI_MSG_DBG, "SPINDLE_ON: spindle %d/%d speed %d\n",
-                        emcmotCommand->spindle, emcmotConfig->numSpindles, (int) emcmotCommand->vel);
-	    spindle_num = emcmotCommand->spindle;
-        if (spindle_num >= emcmotConfig->numSpindles){
-            reportError(_("Attempt to start non-existent spindle"));
-            emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND;
-            break;
-        }
-        s0 = spindle_num;
-        s1 = spindle_num;
-        if (spindle_num ==-1){
-            s0 = 0;
-            s1 = motion_num_spindles - 1;
-        }
-        for (n = s0; n<=s1; n++){
-
-	        if (*(emcmot_hal_data->spindle[n].spindle_orient))
-	    	rtapi_print_msg(RTAPI_MSG_DBG, "SPINDLE_ORIENT cancelled by SPINDLE_ON\n");
-	        if (*(emcmot_hal_data->spindle[n].spindle_locked))
-		    rtapi_print_msg(RTAPI_MSG_DBG, "spindle-locked cleared by SPINDLE_ON\n");
-	        *(emcmot_hal_data->spindle[n].spindle_locked) = 0;
-	        *(emcmot_hal_data->spindle[n].spindle_orient) = 0;
-	        emcmotStatus->spindle_status[n].orient_state = EMCMOT_ORIENT_NONE;
-
-	        /* if (emcmotStatus->spindle.orient) { */
-	        /* 	reportError(_("can\'t turn on spindle during orient in progress")); */
-	        /* 	emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND; */
-	        /* 	tpAbort(&emcmotInternal->tp); */
-	        /* 	SET_MOTION_ERROR_FLAG(1); */
-	        /* } else {...} */
-	        rtapi_print_msg(RTAPI_MSG_DBG, "command state %d\n", emcmotCommand->state);
-	        emcmotStatus->spindle_status[n].state = emcmotCommand->state;
-	        emcmotStatus->spindle_status[n].speed = emcmotCommand->vel;
-	        emcmotStatus->spindle_status[n].css_factor = emcmotCommand->ini_maxvel;
-	        emcmotStatus->spindle_status[n].xoffset = emcmotCommand->acc;
-            if (emcmotCommand->state) {
-	            if (emcmotCommand->vel >= 0) {
-		        emcmotStatus->spindle_status[n].direction = 1;
-	            } else {
-		        emcmotStatus->spindle_status[n].direction = -1;
-	            }
-	            emcmotStatus->spindle_status[n].brake = 0; //disengage brake
-            }
-            apply_spindle_limits(&emcmotStatus->spindle_status[n]);
-        }
-        emcmotStatus->atspeed_next_feed = emcmotCommand->wait_for_spindle_at_speed;
-
-       // check whether it's passed correctly
-       if (!emcmotStatus->atspeed_next_feed){
-           rtapi_print_msg(RTAPI_MSG_DBG, "SPINDLE_ON without wait-for-atspeed");
-       }
-	   break;
-
-	case EMCMOT_SPINDLE_OFF:
-	    rtapi_print_msg(RTAPI_MSG_DBG, "SPINDLE_OFF");
-	    spindle_num = emcmotCommand->spindle;
-        if (spindle_num >= emcmotConfig->numSpindles){
-            reportError(_("Attempt to stop non-existent spindle <%d>"),spindle_num);
-            emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND;
-            break;
-        }
-        s0 = spindle_num;
-        s1 = spindle_num;
-        if (spindle_num ==-1){
-            s0 = 0;
-            s1 = motion_num_spindles - 1;
-        }
-        for (n = s0; n<=s1; n++){
-
-	        emcmotStatus->spindle_status[n].state = 0;
-	        emcmotStatus->spindle_status[n].speed = 0;
-	        emcmotStatus->spindle_status[n].direction = 0;
-	        emcmotStatus->spindle_status[n].brake = 1; // engage brake
-	        if (*(emcmot_hal_data->spindle[n].spindle_orient))
-		    rtapi_print_msg(RTAPI_MSG_DBG, "SPINDLE_ORIENT cancelled by SPINDLE_OFF");
-	        if (*(emcmot_hal_data->spindle[n].spindle_locked)){
-		    rtapi_print_msg(RTAPI_MSG_DBG, "spindle-locked cleared by SPINDLE_OFF");
-	            *(emcmot_hal_data->spindle[n].spindle_locked) = 0;
-            }
-	        *(emcmot_hal_data->spindle[n].spindle_orient) = 0;
-	        emcmotStatus->spindle_status[n].orient_state = EMCMOT_ORIENT_NONE;
-        }
-	    break;
-
-	case EMCMOT_SPINDLE_ORIENT:
-	    rtapi_print_msg(RTAPI_MSG_DBG, "SPINDLE_ORIENT");
-	    spindle_num = emcmotCommand->spindle;
-        if (spindle_num >= emcmotConfig->numSpindles){
-            reportError(_("Attempt to orient non-existent spindle <%d>"),spindle_num);
-            emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND;
-            break;
-        }
-        s0 = spindle_num;
-        s1 = spindle_num;
-        if (spindle_num ==-1){
-            s0 = 0;
-            s1 = motion_num_spindles - 1;
-        }
-        for (n = s0; n<=s1; n++){
-
-	        if (n > emcmotConfig->numSpindles){
-                rtapi_print_msg(RTAPI_MSG_ERR, "spindle number <%d> too high in M19",n);
-                break;
-	        }
-	        if (*(emcmot_hal_data->spindle[n].spindle_orient)) {
-		    rtapi_print_msg(RTAPI_MSG_DBG, "orient already in progress");
-
-		    // mah:FIXME unsure whether this is ok or an error
-		    /* reportError(_("orient already in progress")); */
-		    /* emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND; */
-		    /* tpAbort(&emcmotInternal->tp); */
-		    /* SET_MOTION_ERROR_FLAG(1); */
-	        }
-	        emcmotStatus->spindle_status[n].orient_state = EMCMOT_ORIENT_IN_PROGRESS;
-	        emcmotStatus->spindle_status[n].speed = 0;
-	        emcmotStatus->spindle_status[n].direction = 0;
-	        // so far like spindle stop, except opening brake
-	        emcmotStatus->spindle_status[n].brake = 0; // open brake
-
-            // https://github.com/LinuxCNC/linuxcnc/issues/3389
-            emcmotStatus->spindle_status[n].state = 0;
-            *(emcmot_hal_data->spindle[n].spindle_on) = 0;
-            // https://github.com/LinuxCNC/linuxcnc/issues/3389
-
-	        *(emcmot_hal_data->spindle[n].spindle_orient_angle) = emcmotCommand->orientation;
-	        *(emcmot_hal_data->spindle[n].spindle_orient_mode) = emcmotCommand->mode;
-	        *(emcmot_hal_data->spindle[n].spindle_locked) = 0;
-	        *(emcmot_hal_data->spindle[n].spindle_orient) = 1;
-
-	        // mirror in spindle status
-	        emcmotStatus->spindle_status[n].orient_fault = 0; // this pin read during spindle-orient == 1
-	        emcmotStatus->spindle_status[n].locked = 0;
-        }
-	    break;
-
-	case EMCMOT_SPINDLE_INCREASE:
-	    rtapi_print_msg(RTAPI_MSG_DBG, "SPINDLE_INCREASE");
-	    spindle_num = emcmotCommand->spindle;
-        if (spindle_num >= emcmotConfig->numSpindles){
-            reportError(_("Attempt to increase non-existent spindle <%d>"),spindle_num);
-            emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND;
-            break;
-        }
-        s0 = spindle_num;
-        s1 = spindle_num;
-        if (spindle_num ==-1){
-            s0 = 0;
-            s1 = motion_num_spindles - 1;
-        }
-        for (n = s0; n<=s1; n++){
-	        if (emcmotStatus->spindle_status[n].speed > 0) {
-		    emcmotStatus->spindle_status[n].speed += emcmotStatus->spindle_status[n].increment;
-	        } else if (emcmotStatus->spindle_status[n].speed < 0) {
-		    emcmotStatus->spindle_status[n].speed -= emcmotStatus->spindle_status[n].increment;
-	        }
-            apply_spindle_limits(&emcmotStatus->spindle_status[n]);
-        }
-	    break;
-
-	case EMCMOT_SPINDLE_DECREASE:
-	    rtapi_print_msg(RTAPI_MSG_DBG, "SPINDLE_DECREASE");
-	    spindle_num = emcmotCommand->spindle;
-        if (spindle_num >= emcmotConfig->numSpindles){
-            reportError(_("Attempt to decrease non-existent spindle <%d>."),spindle_num);
-            emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND;
-            break;
-        }
-        s0 = spindle_num;
-        s1 = spindle_num;
-        if (spindle_num ==-1){
-            s0 = 0;
-            s1 = motion_num_spindles - 1;
-        }
-        for (n = s0; n<=s1; n++){
-            if (emcmotStatus->spindle_status[n].speed > emcmotStatus->spindle_status[n].increment) {
-                emcmotStatus->spindle_status[n].speed -= emcmotStatus->spindle_status[n].increment;
-            } else if (emcmotStatus->spindle_status[n].speed < -1.0 * emcmotStatus->spindle_status[n].increment) {
-                emcmotStatus->spindle_status[n].speed += emcmotStatus->spindle_status[n].increment;
-            }
-            apply_spindle_limits(&emcmotStatus->spindle_status[n]);
-        }
-        break;
-
-	case EMCMOT_SPINDLE_BRAKE_ENGAGE:
-	    rtapi_print_msg(RTAPI_MSG_DBG, "SPINDLE_BRAKE_ENGAGE");
-	    spindle_num = emcmotCommand->spindle;
-        if (spindle_num >= emcmotConfig->numSpindles){
-            reportError(_("Attempt to engage brake of non-existent spindle <%d>"),spindle_num);
-            emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND;
-            break;
-        }
-        s0 = spindle_num;
-        s1 = spindle_num;
-        if (spindle_num ==-1){
-            s0 = 0;
-            s1 = motion_num_spindles - 1;
-        }
-        for (n = s0; n<=s1; n++){
-
-	        emcmotStatus->spindle_status[n].speed = 0;
-	        emcmotStatus->spindle_status[n].direction = 0;
-	        emcmotStatus->spindle_status[n].brake = 1;
-        }
-	    break;
-
-	case EMCMOT_SPINDLE_BRAKE_RELEASE:
-	    rtapi_print_msg(RTAPI_MSG_DBG, "SPINDLE_BRAKE_RELEASE");
-	    spindle_num = emcmotCommand->spindle;
-        if (spindle_num >= emcmotConfig->numSpindles){
-            reportError(_("Attempt to release brake of non-existent spindle <%d>"),spindle_num);
-            emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND;
-            break;
-        }
-        s0 = spindle_num;
-        s1 = spindle_num;
-        if (spindle_num ==-1){
-            s0 = 0;
-            s1 = motion_num_spindles - 1;
-        }
-        for (n = s0; n<=s1; n++){
-
-	        emcmotStatus->spindle_status[n].brake = 0;
-        }
-	    break;
-
+        case EMCMOT_SET_SPINDLE_PARAMS: command_spindle(SPINDLE_CONFIG); break;
+        case EMCMOT_SPINDLE_ON: command_spindle(SPINDLE_START); break;
+        case EMCMOT_SPINDLE_OFF: command_spindle(SPINDLE_STOP); break;
+        case EMCMOT_SPINDLE_ORIENT: command_spindle(SPINDLE_ORIENT); break;
+        case EMCMOT_SPINDLE_INCREASE: command_spindle(SPINDLE_INCREASE); break;
+        case EMCMOT_SPINDLE_DECREASE: command_spindle(SPINDLE_DECREASE); break;
+        case EMCMOT_SPINDLE_BRAKE_ENGAGE: command_spindle(SPINDLE_BRAKE_ON); break;
+        case EMCMOT_SPINDLE_BRAKE_RELEASE: command_spindle(SPINDLE_BRAKE_OFF); break;
 	case EMCMOT_SET_JOINT_COMP:
 	    rtapi_print_msg(RTAPI_MSG_DBG, "SET_JOINT_COMP for joint %d", joint_num);
-	    if (joint == 0) {
-		break;
-	    }
-	    if (joint->comp.entries >= EMCMOT_COMP_SIZE) {
-		reportError(_("joint %d: too many compensation entries"), joint_num);
-		break;
-	    }
-	    /* point to last entry */
-	    comp_entry = &(joint->comp.array[joint->comp.entries]);
-	    if (emcmotCommand->comp_nominal <= comp_entry[0].nominal) {
-		reportError(_("joint %d: compensation values must increase"), joint_num);
-		break;
-	    }
-	    /* store data to new entry */
-	    comp_entry[1].nominal = emcmotCommand->comp_nominal;
-	    comp_entry[1].fwd_trim = emcmotCommand->comp_forward;
-	    comp_entry[1].rev_trim = emcmotCommand->comp_reverse;
-	    /* calculate slopes from previous entry to the new one */
-	    if ( comp_entry[0].nominal != -DBL_MAX ) {
-		/* but only if the previous entry is "real" */
-		tmp1 = comp_entry[1].nominal - comp_entry[0].nominal;
-		comp_entry[0].fwd_slope =
-		    (comp_entry[1].fwd_trim - comp_entry[0].fwd_trim) / tmp1;
-		comp_entry[0].rev_slope =
-		    (comp_entry[1].rev_trim - comp_entry[0].rev_trim) / tmp1;
-	    } else {
-		/* previous entry is at minus infinity, slopes are zero */
-		comp_entry[0].fwd_trim = comp_entry[1].fwd_trim;
-		comp_entry[0].rev_trim = comp_entry[1].rev_trim;
-	    }
-	    joint->comp.entries++;
+            if (joint) {
+                int result = motion_comp_append(&joint->comp, emcmotCommand->comp_nominal,
+                        emcmotCommand->comp_forward, emcmotCommand->comp_reverse);
+                if (result == 1) {
+                    reportError(_("joint %d: too many compensation entries"), joint_num);
+                } else if (result == 2) {
+                    reportError(_("joint %d: invalid compensation entry"), joint_num);
+                }
+            }
 	    break;
 
         case EMCMOT_SET_OFFSET:
@@ -2060,7 +1290,6 @@ static int dispatch_motion_command(void *arg, long servo_period)
 
 void emcmotCommandHandler_locked(void *arg, long servo_period)
 {
-#ifdef MOTMOD_RUST_JOINTS
     const RustCommandState state = {
         .status_head = &emcmotStatus->head,
         .status_tail = &emcmotStatus->tail,
@@ -2074,29 +1303,6 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
     };
     motion_command_cycle(&state, emcmotCommand->command, emcmotCommand->commandNum,
             arg, servo_period, dispatch_motion_command);
-#else
-    if (emcmotCommand->commandNum != emcmotStatus->commandNumEcho) {
-	/* increment head count-- we'll be modifying emcmotStatus */
-	emcmotStatus->head++;
-	emcmotInternal->head++;
-
-	/* got a new command-- echo command and number... */
-	emcmotStatus->commandEcho = emcmotCommand->command;
-	emcmotStatus->commandNumEcho = emcmotCommand->commandNum;
-
-	/* clear status value by default */
-	emcmotStatus->commandStatus = EMCMOT_COMMAND_OK;
-
-        if (!dispatch_motion_command(arg, servo_period)) {
-            return;
-        }
-	/* synch tail count */
-	emcmotStatus->tail = emcmotStatus->head;
-	emcmotConfig->tail = emcmotConfig->head;
-	emcmotInternal->tail = emcmotInternal->head;
-
-    }
-#endif
 }
 
 

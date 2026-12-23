@@ -1860,6 +1860,11 @@ static PyObject *pygui_rot_offsets(PyObject *s, PyObject *o) {
     return Py_None;
 }
 
+static PyObject *pygui_preview_rotation(PyObject *, PyObject *) {
+    return Py_BuildValue("((ddd)II)", roffsets.x, roffsets.y, roffsets.z,
+                         roffsets.axis_mask, roffsets.respect_offsets);
+}
+
 static PyObject *pydraw_lines(PyObject *s, PyObject *o) {
     PyListObject *li;
     int for_selection = 0;
@@ -2381,6 +2386,7 @@ METH(draw_dwells, "Draw a bunch of dwell positions in the 'rs274.glcanon' format
 METH(line9, "Draw a single line in the 'rs274.glcanon' format; assumes glBegin(GL_LINES)"),
 METH(vertex9, "Get the 3d location for a 9d point"),
 METH(gui_rot_offsets, "Set x,y,z offsets for A,B,C rotations"),
+METH(gui_preview_rotation, "Read the preview rotation mask and offsets"),
 METH(gui_respect_offsets, "Enable rotations about g5x,g92 offsets"),
     {NULL}
 #undef METH

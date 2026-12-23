@@ -8,7 +8,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 SRC = HERE.parents[1]
-TP = SRC / "emc/tp"
+TP = Path(os.environ["LINUXCNC_REFERENCE_SRC"]) / "emc/tp"
 
 
 def functions(filename, names):

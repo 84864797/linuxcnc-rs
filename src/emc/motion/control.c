@@ -34,7 +34,8 @@
 #include "axis.h"
 #include "kinematics.h"  //for kinematicsSwitchable()
 
-#ifdef MOTMOD_RUST_JOINTS
+#include "spindle_rust.h"
+
 #include "joint_io.h"
 typedef struct {
     size_t width, acceleration_limit, free_planner, cubic, position, coarse_position;
@@ -104,7 +105,6 @@ _Static_assert(EMCMOT_JOINT_ENABLE_BIT == 1 && EMCMOT_JOINT_ACTIVE_BIT == 2
 
 extern void motion_update_mode(const RustModeState *, emcmot_joint_t *, size_t, size_t,
         double *, size_t, const RustJointFields *, const RustModeOps *);
-#endif
 
 // Mark strings for translation, but defer translation to userspace
 #define _(s) (s)
@@ -266,7 +266,6 @@ static void handle_kinematicsSwitch(void);
 *                        PUBLIC FUNCTION CODE                          *
 ************************************************************************/
 
-#ifdef MOTMOD_RUST_JOINTS
 typedef struct {
     unsigned char *head, *tail;
     unsigned int *heartbeat;
@@ -334,7 +333,6 @@ static const RustServoOps rust_servo_ops = {
     .write_homing_pins = servo_write_homing,
     .publish_status = update_status,
 };
-#endif
 
 /*
   emcmotController() runs the trajectory and interpolation calculations
@@ -383,7 +381,6 @@ void emcmotController(void *arg, long period)
         last_period = period;
     }
 
-#ifdef MOTMOD_RUST_JOINTS
     const RustServoState state = {
         .head = &emcmotStatus->head,
         .tail = &emcmotStatus->tail,
@@ -392,40 +389,6 @@ void emcmotController(void *arg, long period)
         .mode = &emcmotStatus->motion_state,
     };
     motion_servo_cycle(&state, &rust_servo_ops, period);
-#else
-    /* increment head count to indicate work in progress */
-    emcmotStatus->head++;
-    /* here begins the core of the controller */
-
-    read_homing_in_pins(ALL_JOINTS);
-    handle_kinematicsSwitch();
-    process_inputs();
-    do_forward_kins();
-    process_probe_inputs();
-    check_for_faults();
-    set_operating_mode();
-    if (!*emcmot_hal_data->jog_inhibit) {
-        handle_jjogwheels();
-    }
-    if (!emcmotStatus->on_soft_limit && !*emcmot_hal_data->jog_inhibit) {  // change from teleop to move off joint soft limit
-        axis_handle_jogwheels(GET_MOTION_TELEOP_FLAG(), GET_MOTION_ENABLE_FLAG(), get_homing_is_active());
-    }
-    if (   (emcmotStatus->motion_state == EMCMOT_MOTION_FREE)
-        && do_homing()) {
-        switch_to_teleop_mode();
-    }
-
-    get_pos_cmds(period);
-    compute_screw_comp();
-    *(emcmot_hal_data->eoffset_active) = axis_plan_external_offsets(servo_period, GET_MOTION_ENABLE_FLAG(), get_allhomed());
-    output_to_hal();
-    write_homing_out_pins(ALL_JOINTS);
-    update_status();
-    /* here ends the core of the controller */
-    emcmotStatus->heartbeat++;
-    /* set tail to head, to indicate work complete */
-    emcmotStatus->tail = emcmotStatus->head;
-#endif
 /* end of controller function */
 }
 
@@ -496,57 +459,7 @@ static void handle_kinematicsSwitch(void) {
     tpSetPos(&emcmotInternal->coord_tp, &emcmotStatus->carte_pos_cmd);
 } //handle_kinematicsSwitch()
 
-#ifndef MOTMOD_RUST_JOINTS
-static void joint_feedback_c(emcmot_joint_t *joint, double motor_feedback, int index_seen, int homed_extra_joint)
-{
-	/* copy data from HAL to joint structure */
-	joint->motor_pos_fb = motor_feedback;
-	/* calculate pos_fb */
-	if (index_seen) {
-	    /* special case - we're homing the joint, and it just
-	       hit the index.  The encoder count might have made a
-	       step change.  The homing code will correct for it
-	       later, so we ignore motor_pos_fb and set pos_fb
-	       to match the commanded value instead. */
-	    joint->pos_fb = joint->pos_cmd;
-	} else {
-	    /* normal case: subtract backlash comp and motor offset */
-	    joint->pos_fb = joint->motor_pos_fb -
-		(joint->backlash_filt + joint->motor_offset);
-	}
-	/* calculate following error */
-	if ( homed_extra_joint ) {
-	    joint->ferror = 0; // not relevant for homed extrajoints
-	} else {
-	    joint->ferror = joint->pos_cmd - joint->pos_fb;
-	}
-	double abs_ferror = fabs(joint->ferror);
-	/* update maximum ferror if needed */
-	if (abs_ferror > joint->ferror_high_mark) {
-	    joint->ferror_high_mark = abs_ferror;
-	}
 
-	/* calculate following error limit */
-	if (joint->vel_limit > 0.0) {
-	    joint->ferror_limit =
-		joint->max_ferror * fabs(joint->vel_cmd) / joint->vel_limit;
-	} else {
-	    joint->ferror_limit = 0;
-	}
-	if (joint->ferror_limit < joint->min_ferror) {
-	    joint->ferror_limit = joint->min_ferror;
-	}
-	/* update following error flag */
-	if (abs_ferror > joint->ferror_limit) {
-	    SET_JOINT_FERROR_FLAG(joint, 1);
-	} else {
-	    SET_JOINT_FERROR_FLAG(joint, 0);
-	}
-
-}
-#endif
-
-#ifdef MOTMOD_RUST_JOINTS
 typedef struct {
     double feed, rapid, adaptive;
     int coordinated, free, traverse, reverse;
@@ -568,14 +481,10 @@ static int set_adaptive_direction(int reverse)
 {
     return tpSetRunDir(&emcmotInternal->coord_tp, reverse ? TC_DIR_REVERSE : TC_DIR_FORWARD);
 }
-#endif
 
 static void process_inputs(void)
 {
     int joint_num, spindle_num;
-#ifndef MOTMOD_RUST_JOINTS
-    double scale;
-#endif
     joint_hal_t *joint_data;
     emcmot_joint_t *joint;
     unsigned char enables;
@@ -588,7 +497,6 @@ static void process_inputs(void)
 		emcmotStatus->spindle_status[spindle_num].at_speed =
 				*emcmot_hal_data->spindle[spindle_num].spindle_is_atspeed;
     }
-#ifdef MOTMOD_RUST_JOINTS
     const RustFeedInputs input = {
         .feed = emcmotStatus->feed_scale,
         .rapid = emcmotStatus->rapid_scale,
@@ -611,82 +519,6 @@ static void process_inputs(void)
         spindle->net_scale = motion_spindle_scale(enables, spindle->scale,
                 *emcmot_hal_data->spindle[spindle_num].spindle_inhibit);
     }
-#else
-    /* compute net feed and spindle scale factors */
-    if ( emcmotStatus->motion_state == EMCMOT_MOTION_COORD ) {
-	/* use the enables that were queued with the current move */
-	enables = emcmotStatus->enables_queued;
-    } else {
-	/* use the enables that are in effect right now */
-	enables = emcmotStatus->enables_new;
-    }
-    /* feed scaling first:  feed_scale, adaptive_feed, and feed_hold */
-    scale = 1.0;
-    if (   (emcmotStatus->motion_state != EMCMOT_MOTION_FREE)
-        && (enables & FS_ENABLED) ) {
-        if (emcmotStatus->motionType == EMC_MOTION_TYPE_TRAVERSE) {
-            scale *= emcmotStatus->rapid_scale;
-        } else {
-            scale *= emcmotStatus->feed_scale;
-        }
-    }
-    if ( enables & AF_ENABLED ) {
-        /* read and clamp adaptive feed HAL pin */
-        double adaptive_feed_in = *emcmot_hal_data->adaptive_feed;
-        // Clip range to +/- 1.0
-        if ( adaptive_feed_in > 1.0 ) {
-            adaptive_feed_in = 1.0;
-        } else if (adaptive_feed_in < -1.0) {
-            adaptive_feed_in = -1.0;
-        }
-        // Handle case of negative adaptive feed
-        // Actual scale factor is always positive by default
-        double adaptive_feed_out = fabs(adaptive_feed_in);
-        // Case 1: positive to negative direction change
-        if ( adaptive_feed_in < 0.0 && emcmotInternal->coord_tp.reverse_run == TC_DIR_FORWARD) {
-            // User commands feed in reverse direction, but we're not running in reverse yet
-            if (tpSetRunDir(&emcmotInternal->coord_tp, TC_DIR_REVERSE) != TP_ERR_OK) {
-                // Need to decelerate to a stop first
-                adaptive_feed_out = 0.0;
-            }
-        } else if (adaptive_feed_in > 0.0 && emcmotInternal->coord_tp.reverse_run == TC_DIR_REVERSE ) {
-            // User commands feed in forward direction, but we're running in reverse
-            if (tpSetRunDir(&emcmotInternal->coord_tp, TC_DIR_FORWARD) != TP_ERR_OK) {
-                // Need to decelerate to a stop first
-                adaptive_feed_out = 0.0;
-            }
-        }
-        //Otherwise, if direction and sign match, we're ok
-        scale *= adaptive_feed_out;
-    }
-    if ( enables & FH_ENABLED ) {
-	/* read feed hold HAL pin */
-	if ( *emcmot_hal_data->feed_hold ) {
-	    scale = 0;
-	}
-    }
-    /*non maskable (except during spinndle synch move) feed hold inhibit pin */
-	if ( enables & *emcmot_hal_data->feed_inhibit ) {
-	    scale = 0;
-	}
-    /* save the resulting combined scale factor */
-    emcmotStatus->net_feed_scale = scale;
-
-    /* now do spindle scaling */
-    for (spindle_num=0; spindle_num < emcmotConfig->numSpindles; spindle_num++){
-		scale = 1.0;
-		if ( enables & SS_ENABLED ) {
-			scale *= emcmotStatus->spindle_status[spindle_num].scale;
-		}
-		/*non maskable (except during spindle synch move) spindle inhibit pin */
-		if ( enables & *emcmot_hal_data->spindle[spindle_num].spindle_inhibit ) {
-			scale = 0;
-		}
-		/* save the resulting combined scale factor */
-		emcmotStatus->spindle_status[spindle_num].net_scale = scale;
-    }
-
-#endif
 
     /* read and process per-joint inputs */
     for (joint_num = 0; joint_num < ALL_JOINTS ; joint_num++) {
@@ -701,12 +533,8 @@ static void process_inputs(void)
         double motor_feedback = *joint_data->motor_pos_fb;
         int index_seen = get_homing_at_index_search_wait(joint_num) && !get_index_enable(joint_num);
         int homed_extra_joint = IS_EXTRA_JOINT(joint_num) && get_homed(joint_num);
-#ifdef MOTMOD_RUST_JOINTS
         motion_joint_feedback(joint, motor_feedback, index_seen,
                 homed_extra_joint, &rust_joint_io);
-#else
-        joint_feedback_c(joint, motor_feedback, index_seen, homed_extra_joint);
-#endif
 
 	/* read limit switches */
 	if (*(joint_data->pos_lim_sw)) {
@@ -732,31 +560,23 @@ static void process_inputs(void)
     // a fault was signalled during a spindle-orient in progress
     // signal error, and cancel the orient
     for (spindle_num = 0; spindle_num < emcmotConfig->numSpindles; spindle_num++){
-        if(*(emcmot_hal_data->spindle[spindle_num].spindle_amp_fault)){
-            emcmotStatus->spindle_status[spindle_num].fault = 1;
-        }else{
-            emcmotStatus->spindle_status[spindle_num].fault = 0;
+        spindle_status_t *spindle = &emcmotStatus->spindle_status[spindle_num];
+        int orient = motion_spindle_orient_feedback(spindle,
+                *emcmot_hal_data->spindle[spindle_num].spindle_amp_fault,
+                *emcmot_hal_data->spindle[spindle_num].spindle_orient,
+                *emcmot_hal_data->spindle[spindle_num].spindle_orient_fault,
+                *emcmot_hal_data->spindle[spindle_num].spindle_is_oriented);
+        if (orient != 0) {
+            *emcmot_hal_data->spindle[spindle_num].spindle_orient = 0;
         }
-		if (*(emcmot_hal_data->spindle[spindle_num].spindle_orient)) {
-			if (*(emcmot_hal_data->spindle[spindle_num].spindle_orient_fault)) {
-				emcmotStatus->spindle_status[spindle_num].orient_state = EMCMOT_ORIENT_FAULTED;
-				*(emcmot_hal_data->spindle[spindle_num].spindle_orient) = 0;
-				emcmotStatus->spindle_status[spindle_num].orient_fault =
-						*(emcmot_hal_data->spindle[spindle_num].spindle_orient_fault);
-				reportError(_("fault %d during orient in progress"),
-						emcmotStatus->spindle_status[spindle_num].orient_fault);
-				emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND;
-				tpAbort(&emcmotInternal->coord_tp);
-				SET_MOTION_ERROR_FLAG(1);
-			} else if (*(emcmot_hal_data->spindle[spindle_num].spindle_is_oriented)) {
-				*(emcmot_hal_data->spindle[spindle_num].spindle_orient) = 0;
-				*(emcmot_hal_data->spindle[spindle_num].spindle_locked) = 1;
-				emcmotStatus->spindle_status[spindle_num].locked = 1;
-				emcmotStatus->spindle_status[spindle_num].brake = 1;
-				emcmotStatus->spindle_status[spindle_num].orient_state = EMCMOT_ORIENT_COMPLETE;
-				rtapi_print_msg(RTAPI_MSG_DBG, "SPINDLE_ORIENT complete, spindle locked");
-			}
-		}
+        if (orient == 1) {
+            reportError(_("fault %d during orient in progress"), spindle->orient_fault);
+            emcmotStatus->commandStatus = EMCMOT_COMMAND_INVALID_COMMAND;
+            tpAbort(&emcmotInternal->coord_tp);
+            SET_MOTION_ERROR_FLAG(1);
+        } else if (orient == 2) {
+            *emcmot_hal_data->spindle[spindle_num].spindle_locked = 1;
+        }
     }
     // if jog in progress stop the jog if requested
     if (enables & *(emcmot_hal_data->jog_is_active) && (*(emcmot_hal_data->jog_stop) || *(emcmot_hal_data->jog_stop_immediate))) {
@@ -785,117 +605,140 @@ static void joint_jog_abort_all(bool immediate)
     }
 }
 
-static void do_forward_kins(void)
+typedef struct {
+    EmcPose *command, *feedback;
+    const EmcPose *home;
+    int *command_ok, *feedback_ok;
+    int kinematics, all_homed;
+} RustCartesianState;
+
+typedef struct {
+    RustCartesianState cartesian;
+    emcmot_joint_t *joints;
+    size_t count, kinematics_count;
+    EMCMOT_MOTION_FLAG *flags;
+    int *enabling, teleoperating, state;
+    int *on_soft_limit, *overriding, *override_mask;
+    bool *coord_cubic_active;
+    int *coord_offset_limit, *teleop_offset_limit;
+    hal_bit_t *offset_limited;
+    double acceleration, servo_period;
+} RustPositionState;
+
+typedef struct {
+    int (*forward)(const double *, EmcPose *);
+    int (*inverse)(const EmcPose *, double *);
+    int (*homed)(int);
+    double (*wheel_fraction)(int);
+    void (*abort_axis_jog)(void);
+    int (*axis_jog_active)(void);
+    int (*run_coord)(long);
+    int (*coord_done)(void);
+    int (*run_teleop)(void);
+    void (*report_kinematics)(int);
+    void (*report_limit)(int, int);
+} RustPositionOps;
+
+_Static_assert(EMCMOT_MAX_JOINTS == 16 && sizeof(EmcPose) == 9 * sizeof(double)
+        && offsetof(EmcPose, w) == 8 * sizeof(double)
+        && KINEMATICS_IDENTITY == 1 && KINEMATICS_INVERSE_ONLY == 3 && KINEMATICS_BOTH == 4,
+        "Rust Cartesian position and kinematics layout");
+extern void motion_cartesian_feedback(const RustCartesianState *, const emcmot_joint_t *,
+        size_t, EMCMOT_MOTION_FLAG, const RustJointFields *, int (*)(const double *, EmcPose *));
+extern void motion_position_cycle(const RustPositionState *, const RustPositionOps *,
+        const RustJointFields *, long);
+
+static RustCartesianState cartesian_state(void)
 {
-/* there are four possibilities for kinType:
+    return (RustCartesianState){
+        .command = &emcmotStatus->carte_pos_cmd,
+        .feedback = &emcmotStatus->carte_pos_fb,
+        .home = &emcmotStatus->world_home,
+        .command_ok = &emcmotStatus->carte_pos_cmd_ok,
+        .feedback_ok = &emcmotStatus->carte_pos_fb_ok,
+        .kinematics = emcmotConfig->kinType,
+        .all_homed = get_allhomed(),
+    };
+}
 
-   IDENTITY: Both forward and inverse kins are available, and they
-   can used without an initial guess, even if one or more joints
-   are not homed.  In this case, we apply the forward kins to the
-   joint->pos_fb to produce carte_pos_fb, and if all axes are homed
-   we set carte_pos_fb_ok to 1 to indicate that the feedback data
-   is good.
+static int position_forward(const double *joints, EmcPose *pose)
+{
+    return kinematicsForward(joints, pose, &fflags, &iflags);
+}
 
-   BOTH: Both forward and inverse kins are available, but the forward
-   kins need an initial guess, and/or the kins require all joints to
-   be homed before they work properly.  Here we must tread carefully.
-   IF all the joints have been homed, we apply the forward kins to
-   the joint->pos_fb to produce carte_pos_fb, and set carte_pos_fb_ok
-   to indicate that the feedback is good.  We use the previous value
-   of carte_pos_fb as the initial guess.  If all joints have not been
-   homed, we don't call the kinematics, instead we set carte_pos_fb to
-   the cartesean coordinates of home, as stored in the global worldHome,
-   and we set carte_fb_ok to 0 to indicate that the feedback is invalid.
-\todo  FIXME - maybe setting to home isn't the right thing to do.  We need
-   it to be set to home eventually, (right before the first attempt to
-   run the kins), but that doesn't mean we should say we're at home
-   when we're not.
+static int position_inverse(const EmcPose *pose, double *joints)
+{
+    return kinematicsInverse(pose, joints, &iflags, &fflags);
+}
 
-   INVERSE_ONLY: Only inverse kinematics are available, forward
-   kinematics cannot be used.  So we have to fake it, the question is
-   simply "what way of faking it is best".  In free mode, or if all
-   axes have not been homed, the feedback position is unknown.  If
-   we are in teleop or coord mode, or if we are in free mode and all
-   axes are homed, and haven't been moved since they were homed, then
-   we set carte_pos_fb to carte_pos_cmd, and set carte_pos_fb_ok to 1.
-   If we are in free mode, and any joint is not homed, or any joint has
-   moved since it was homed, we leave cart_pos_fb alone, and set
-   carte_pos_fb_ok to 0.
+static int position_homed(int joint) { return get_homed(joint); }
+static int position_coord_done(void) { return tpIsDone(&emcmotInternal->coord_tp); }
+static int position_axis_jog_active(void) { return axis_jog_is_active(); }
+static void position_abort_axis_jog(void) { axis_jog_abort_all(1); }
 
-   FORWARD_ONLY: Only forward kinematics are available, inverse kins
-   cannot be used.  This exists for completeness only, since EMC won't
-   work without inverse kinematics.
+static double position_wheel_fraction(int joint)
+{
+    return *emcmot_hal_data->joint[joint].jjog_accel_fraction;
+}
 
-*/
+static int position_run_coord(long period)
+{
+    tpRunCycle(&emcmotInternal->coord_tp, period);
+    tpGetPos(&emcmotInternal->coord_tp, &emcmotStatus->carte_pos_cmd);
+    return axis_update_coord_with_bound(pcmd_p, servo_period) != 0;
+}
 
-/*! \todo FIXME FIXME FIXME - need to put a rate divider in here, run it
-   at the traj rate */
+static int position_run_teleop(void)
+{
+    int limited = axis_calc_motion(servo_period);
+    axis_sync_carte_pos_to_teleop_tp(+1, pcmd_p);
+    return limited;
+}
 
-    double joint_pos[EMCMOT_MAX_JOINTS] = {0,};
-    int joint_num, result;
-    emcmot_joint_t *joint;
-
-    /* copy joint position feedback to local array */
-    for (joint_num = 0; joint_num < NO_OF_KINS_JOINTS; joint_num++) {
-	/* point to joint struct */
-	joint = &joints[joint_num];
-	/* copy feedback */
-	joint_pos[joint_num] = joint->pos_fb;
-    }
-    switch (emcmotConfig->kinType) {
-
-    case KINEMATICS_IDENTITY:
-	kinematicsForward(joint_pos, &emcmotStatus->carte_pos_fb, &fflags,
-	    &iflags);
-	if (get_allhomed()) {
-	    emcmotStatus->carte_pos_fb_ok = 1;
-	} else {
-	    emcmotStatus->carte_pos_fb_ok = 0;
-	}
-	break;
-
-    case KINEMATICS_BOTH:
-	if (get_allhomed()) {
-	    /* is previous value suitable for use as initial guess? */
-	    if (!emcmotStatus->carte_pos_fb_ok) {
-		/* no, use home position as initial guess */
-		emcmotStatus->carte_pos_fb = emcmotStatus->world_home;
-	    }
-	    /* calculate Cartesean position feedback from joint pos fb */
-	    result =
-		kinematicsForward(joint_pos, &emcmotStatus->carte_pos_fb,
-		&fflags, &iflags);
-	    /* check to make sure kinematics converged */
-	    if (result < 0) {
-		/* error during kinematics calculations */
-		emcmotStatus->carte_pos_fb_ok = 0;
-	    } else {
-		/* it worked! */
-		emcmotStatus->carte_pos_fb_ok = 1;
-	    }
-	} else {
-	    emcmotStatus->carte_pos_fb_ok = 0;
-	}
-	break;
-
-    case KINEMATICS_INVERSE_ONLY:
-
-	if ((GET_MOTION_COORD_FLAG()) || (GET_MOTION_TELEOP_FLAG())) {
-	    /* use Cartesean position command as feedback value */
-	    emcmotStatus->carte_pos_fb = emcmotStatus->carte_pos_cmd;
-	    emcmotStatus->carte_pos_fb_ok = 1;
-	} else {
-	    emcmotStatus->carte_pos_fb_ok = 0;
-	}
-	break;
-
-    default:
-	emcmotStatus->carte_pos_fb_ok = 0;
-	break;
+static void position_report_kinematics(int invalid_joint)
+{
+    if (invalid_joint < 0) {
+        reportError(_("kinematicsInverse failed"));
+    } else {
+        reportError(_("kinematicsInverse gave non-finite joint location on joint %d"), invalid_joint);
     }
 }
 
-#ifdef MOTMOD_RUST_JOINTS
+static void position_report_limit(int joint, int direction)
+{
+    if (direction < 0) {
+        reportError(_("Exceeded NEGATIVE soft limit (%.5f) on joint %d\n"), joints[joint].min_pos_limit, joint);
+    } else {
+        reportError(_("Exceeded POSITIVE soft limit (%.5f) on joint %d\n"), joints[joint].max_pos_limit, joint);
+    }
+    if (emcmotConfig->kinType == KINEMATICS_IDENTITY) {
+        reportError(_("Joint must be unhomed, jogged into limits, rehomed"));
+    } else {
+        reportError(_("Hint: switch to joint mode to jog off soft limit"));
+    }
+}
+
+static const RustPositionOps rust_position_ops = {
+    .forward = position_forward,
+    .inverse = position_inverse,
+    .homed = position_homed,
+    .wheel_fraction = position_wheel_fraction,
+    .abort_axis_jog = position_abort_axis_jog,
+    .axis_jog_active = position_axis_jog_active,
+    .run_coord = position_run_coord,
+    .coord_done = position_coord_done,
+    .run_teleop = position_run_teleop,
+    .report_kinematics = position_report_kinematics,
+    .report_limit = position_report_limit,
+};
+
+static void do_forward_kins(void)
+{
+    RustCartesianState state = cartesian_state();
+    motion_cartesian_feedback(&state, joints, NO_OF_KINS_JOINTS, emcmotStatus->motionFlag,
+            &rust_joint, position_forward);
+}
+
 typedef struct {
     int *previous, *value, *probing, *tripped;
     EMCMOT_MOTION_FLAG *flags;
@@ -938,12 +781,10 @@ static int probe_abort_axis_jogs(void)
 {
     return axis_jog_abort_all(1);
 }
-#endif
 
 static void process_probe_inputs(void)
 {
     static int old_probeVal = 0;
-#ifdef MOTMOD_RUST_JOINTS
     static const RustProbeOps ops = {
         .abort_trajectory = probe_abort_trajectory,
         .homing = probe_homing,
@@ -975,109 +816,8 @@ static void process_probe_inputs(void)
     case 5: reportError(_("Probe tripped during a joint jog.")); break;
     case 6: reportError(_("Probe tripped during a coordinate jog.")); break;
     }
-#else
-    unsigned char probe_type = emcmotStatus->probe_type;
-
-    // don't error
-    char probe_suppress = probe_type & 1;
-
-    // trigger when the probe clears, instead of the usual case of triggering when it trips
-    char probe_whenclears = !!(probe_type & 2);
-
-    /* read probe input */
-    emcmotStatus->probeVal = !!*(emcmot_hal_data->probe_input);
-    if (emcmotStatus->probing) {
-        /* check if the probe has been tripped */
-        if (emcmotStatus->probeVal ^ probe_whenclears) {
-            /* remember the current position */
-            emcmotStatus->probedPos = emcmotStatus->carte_pos_fb;
-            /* stop! */
-            emcmotStatus->probing = 0;
-            emcmotStatus->probeTripped = 1;
-            tpAbort(&emcmotInternal->coord_tp);
-        /* check if the probe hasn't tripped, but the move finished */
-        } else if (GET_MOTION_INPOS_FLAG() && tpQueueDepth(&emcmotInternal->coord_tp) == 0) {
-            /* we are already stopped, but we need to remember the current
-               position here, because it will still be queried */
-            emcmotStatus->probedPos = emcmotStatus->carte_pos_fb;
-            emcmotStatus->probing = 0;
-            if (probe_suppress) {
-                emcmotStatus->probeTripped = 0;
-            } else if(probe_whenclears) {
-                reportError(_("G38.4 move finished without breaking contact."));
-                SET_MOTION_ERROR_FLAG(1);
-            } else {
-                reportError(_("G38.2 move finished without making contact."));
-                SET_MOTION_ERROR_FLAG(1);
-            }
-        }
-    } else if (!old_probeVal && emcmotStatus->probeVal) {
-        // not probing, but we have a rising edge on the probe.
-        // this could be expensive if we don't stop.
-
-        if(!GET_MOTION_INPOS_FLAG() && tpQueueDepth(&emcmotInternal->coord_tp)) {
-            // running an command
-            if (emcmotStatus->motionType != EMC_MOTION_TYPE_PROBING) {
-                tpAbort(&emcmotInternal->coord_tp);
-                reportError(_("Probe tripped during non-probe move."));
-                SET_MOTION_ERROR_FLAG(1);
-            }
-        } else {
-            // not running a command
-            int i;
-            int aborted = 0;
-
-            for(i=0; i<NO_OF_KINS_JOINTS; i++) {
-                emcmot_joint_t *joint = &joints[i];
-
-                if (!GET_JOINT_ACTIVE_FLAG(joint)) {
-                    /* if joint is not active, skip it */
-                    continue;
-                }
-
-                // inhibit_probe_home_error is set by [TRAJ]->NO_PROBE_HOME_ERROR in the ini file
-                if (!emcmotConfig->inhibit_probe_home_error) {
-                    // abort any homing
-                    if(get_homing(i)) {
-                        do_cancel_homing(i);
-                        aborted=1;
-                    }
-                }
-
-                // inhibit_probe_jog_error is set by [TRAJ]->NO_PROBE_JOG_ERROR in the ini file
-                if (!emcmotConfig->inhibit_probe_jog_error) {
-                    // abort any joint jogs
-                    if(joint->free_tp.enable == 1) {
-                        joint->free_tp.enable = 0;
-                        // since homing uses free_tp, this protection of aborted
-                        // is needed so the user gets the correct error.
-                        if(!aborted) aborted=2;
-                    }
-                }
-            }
-            if (!emcmotConfig->inhibit_probe_jog_error) {
-                if (axis_jog_abort_all(1)) {
-                    aborted = 3;
-                }
-            }
-
-            if(aborted == 1) {
-                reportError(_("Probe tripped during homing motion."));
-            }
-
-            if(aborted == 2) {
-                reportError(_("Probe tripped during a joint jog."));
-            }
-            if(aborted == 3) {
-                reportError(_("Probe tripped during a coordinate jog."));
-            }
-        }
-    }
-    old_probeVal = emcmotStatus->probeVal;
-#endif
 }
 
-#ifdef MOTMOD_RUST_JOINTS
 typedef struct {
     size_t joint_count, spindle_count, misc_count;
     int enabled, enable_input;
@@ -1115,11 +855,9 @@ static void report_servo_fault(int kind, int index)
     case 5: reportError(_("Motion Stopped by misc error %d"), index); break;
     }
 }
-#endif
 
 static void check_for_faults(void)
 {
-#ifdef MOTMOD_RUST_JOINTS
     static const RustFaultOps ops = {
         .homing = probe_homing,
         .spindle_fault = read_spindle_fault,
@@ -1135,87 +873,8 @@ static void check_for_faults(void)
         .override_mask = emcmotStatus->overrideLimitMask,
     };
     motion_check_faults(joints, &emcmotInternal->enabling, &input, &rust_joint, &ops);
-#else
-    int joint_num, spindle_num, error_num;
-    emcmot_joint_t *joint;
-    int neg_limit_override, pos_limit_override;
-
-    /* check for various global fault conditions */
-    /* only check enable input if running */
-    if ( GET_MOTION_ENABLE_FLAG() != 0 ) {
-	if ( *(emcmot_hal_data->enable) == 0 ) {
-	    reportError(_("motion stopped by enable input"));
-	    emcmotInternal->enabling = 0;
-	}
-    }
-    /* check for spindle ampfifier errors */
-    for (spindle_num = 0; spindle_num < emcmotConfig->numSpindles; spindle_num++){
-        if(emcmotStatus->spindle_status[spindle_num].fault && GET_MOTION_ENABLE_FLAG()){
-            reportError(_("spindle %d amplifier fault"), spindle_num);
-            emcmotInternal->enabling = 0;
-        }
-    }
-    /* check for various joint fault conditions */
-    for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-	/* point to joint data */
-	joint = &joints[joint_num];
-	/* only check active, enabled axes */
-	if ( GET_JOINT_ACTIVE_FLAG(joint) && GET_JOINT_ENABLE_FLAG(joint) ) {
-	    /* are any limits for this joint overridden? */
-	    neg_limit_override = emcmotStatus->overrideLimitMask & ( 1 << (joint_num*2));
-	    pos_limit_override = emcmotStatus->overrideLimitMask & ( 2 << (joint_num*2));
-	    /* check for hard limits */
-	    if ((GET_JOINT_PHL_FLAG(joint) && ! pos_limit_override ) ||
-		(GET_JOINT_NHL_FLAG(joint) && ! neg_limit_override )) {
-		/* joint is on limit switch, should we trip? */
-		if (get_homing(joint_num)) {
-		    /* no, ignore limits */
-		} else {
-		    /* trip on limits */
-		    if (!GET_JOINT_ERROR_FLAG(joint)) {
-			/* report the error just this once */
-			reportError(_("joint %d on limit switch error"),
-			    joint_num);
-		    }
-		    SET_JOINT_ERROR_FLAG(joint, 1);
-		    emcmotInternal->enabling = 0;
-		}
-	    }
-	    /* check for amp fault */
-	    if (GET_JOINT_FAULT_FLAG(joint)) {
-		/* joint is faulted, trip */
-		if (!GET_JOINT_ERROR_FLAG(joint)) {
-		    /* report the error just this once */
-		    reportError(_("joint %d amplifier fault"), joint_num);
-		}
-		SET_JOINT_ERROR_FLAG(joint, 1);
-		emcmotInternal->enabling = 0;
-	    }
-	    /* check for excessive following error */
-	    if (GET_JOINT_FERROR_FLAG(joint)) {
-		if (!GET_JOINT_ERROR_FLAG(joint)) {
-		    /* report the error just this once */
-		    reportError(_("joint %d following error"), joint_num);
-		}
-		SET_JOINT_ERROR_FLAG(joint, 1);
-		emcmotInternal->enabling = 0;
-	    }
-	/* end of if JOINT_ACTIVE_FLAG(joint) */
-	}
-    /* end of check for joint faults loop */
-    }
-
-    /* Check Miscellaneous faults */
-    for (error_num=0; error_num < emcmotConfig->numMiscError; error_num++){
-      if(emcmotStatus->misc_error[error_num] && GET_MOTION_ENABLE_FLAG()) {
-        reportError(_("Motion Stopped by misc error %d"), error_num);
-        emcmotInternal->enabling = 0;
-      }
-    }
-#endif
 }
 
-#ifdef MOTMOD_RUST_JOINTS
 static void mode_clear_trajectory(void)
 {
     tpClear(&emcmotInternal->coord_tp);
@@ -1266,11 +925,9 @@ static void mode_finish_entering_teleop(const double *positions)
     kinematicsForward(positions, &emcmotStatus->carte_pos_cmd, &fflags, &iflags);
     mode_sync_teleop_position(-1);
 }
-#endif
 
 static void set_operating_mode(void)
 {
-#ifdef MOTMOD_RUST_JOINTS
     static const RustModeOps ops = {
         .clear_trajectory = mode_clear_trajectory,
         .abort_axis_jogs = mode_abort_axis_jogs,
@@ -1295,182 +952,8 @@ static void set_operating_mode(void)
     double positions[EMCMOT_MAX_JOINTS];
     motion_update_mode(&state, joints, ALL_JOINTS, NO_OF_KINS_JOINTS,
             positions, EMCMOT_MAX_JOINTS, &rust_joint, &ops);
-#else
-    int joint_num;
-    emcmot_joint_t *joint;
-    double positions[EMCMOT_MAX_JOINTS];
-
-    /* check for disabling */
-    if (!emcmotInternal->enabling && GET_MOTION_ENABLE_FLAG()) {
-	/* clear out the motion emcmotInternal->coord_tp and interpolators */
-	tpClear(&emcmotInternal->coord_tp);
-	for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-	    /* point to joint data */
-	    joint = &joints[joint_num];
-	    /* disable free mode planner */
-	    joint->free_tp.enable = 0;
-	    joint->free_tp.curr_vel = 0.0;
-	    /* drain coord mode interpolators */
-	    cubicDrain(&(joint->cubic));
-	    if (GET_JOINT_ACTIVE_FLAG(joint)) {
-		SET_JOINT_INPOS_FLAG(joint, 1);
-		SET_JOINT_ENABLE_FLAG(joint, 0);
-		do_cancel_homing(joint_num);
-	    }
-	    /* don't clear the joint error flag, since that may signify why
-	       we just went into disabled state */
-	}
-
-    axis_jog_abort_all(1);
-
-	SET_MOTION_ENABLE_FLAG(0);
-	/* don't clear the motion error flag, since that may signify why we
-	   just went into disabled state */
-    }
-
-    /* check for emcmotInternal->enabling */
-    if (emcmotInternal->enabling && !GET_MOTION_ENABLE_FLAG()) {
-        if (*(emcmot_hal_data->eoffset_limited)) {
-            reportError("Note: Motion enabled after reaching a coordinate "
-                        "soft limit with active external offsets");
-            *(emcmot_hal_data->eoffset_limited) = 0;
-        }
-        axis_initialize_external_offsets();
-        tpSetPos(&emcmotInternal->coord_tp, &emcmotStatus->carte_pos_cmd);
-	for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-	    /* point to joint data */
-	    joint = &joints[joint_num];
-	    joint->free_tp.curr_pos = joint->pos_cmd;
-	    if (GET_JOINT_ACTIVE_FLAG(joint)) {
-		SET_JOINT_ENABLE_FLAG(joint, 1);
-		do_cancel_homing(joint_num);
-	    }
-	    /* clear any outstanding joint errors when going into enabled
-	       state */
-	    SET_JOINT_ERROR_FLAG(joint, 0);
-	}
-	if ( !GET_MOTION_ENABLE_FLAG() ) {
-            if (GET_MOTION_TELEOP_FLAG()) {
-                axis_sync_teleop_tp_to_carte_pos(0, pcmd_p);
-            }
-	}
-	SET_MOTION_ENABLE_FLAG(1);
-	/* clear any outstanding motion errors when going into enabled state */
-	SET_MOTION_ERROR_FLAG(0);
-    }
-
-    /* check for entering teleop mode */
-    if (emcmotInternal->teleoperating && !GET_MOTION_TELEOP_FLAG()) {
-	if (GET_MOTION_INPOS_FLAG()) {
-
-	    /* update coordinated emcmotInternal->coord_tp position */
-	    tpSetPos(&emcmotInternal->coord_tp, &emcmotStatus->carte_pos_cmd);
-	    /* drain the cubics so they'll synch up */
-	    for (joint_num = 0; joint_num < EMCMOT_MAX_JOINTS; joint_num++) {
-		if (joint_num < NO_OF_KINS_JOINTS) {
-		/* point to joint data */
-		    joint = &joints[joint_num];
-		    if (coord_cubic_active && *(emcmot_hal_data->eoffset_active)) {
-		        //skip
-		    } else {
-		        cubicDrain(&(joint->cubic));
-		    }
-		    positions[joint_num] = joint->coarse_pos;
-		} else {
-		    positions[joint_num] = 0;
-		}
-	    }
-	    coord_cubic_active = 0;
-	    /* Initialize things to do when starting teleop mode. */
-	    SET_MOTION_TELEOP_FLAG(1);
-	    SET_MOTION_COORD_FLAG(0);
-	    SET_MOTION_ERROR_FLAG(0);
-
-            kinematicsForward(positions, &emcmotStatus->carte_pos_cmd, &fflags, &iflags);
-            // entering teleop (INPOS), remove ext offsets
-            axis_sync_teleop_tp_to_carte_pos(-1, pcmd_p);
-	} else {
-	    /* not in position-- don't honor mode change */
-	    emcmotInternal->teleoperating = 0;
-	}
-    } else {
-	if (GET_MOTION_INPOS_FLAG()) {
-	    if (!emcmotInternal->teleoperating && GET_MOTION_TELEOP_FLAG()) {
-		SET_MOTION_TELEOP_FLAG(0);
-		if (!emcmotInternal->coordinating) {
-		    for (joint_num = 0; joint_num < NO_OF_KINS_JOINTS; joint_num++) {
-			/* point to joint data */
-			joint = &joints[joint_num];
-			/* update free planner positions */
-			joint->free_tp.curr_pos = joint->pos_cmd;
-		    }
-		}
-	    }
-	}
-
-	/* check for entering coordinated mode */
-	if (emcmotInternal->coordinating && !GET_MOTION_COORD_FLAG()) {
-	    if (GET_MOTION_INPOS_FLAG()) {
-		/* preset traj planner to current position */
-
-                // subtract at coord mode start
-                axis_apply_ext_offsets_to_carte_pos(-1, pcmd_p);
-
-		tpSetPos(&emcmotInternal->coord_tp, &emcmotStatus->carte_pos_cmd);
-		/* drain the cubics so they'll synch up */
-		for (joint_num = 0; joint_num < NO_OF_KINS_JOINTS; joint_num++) {
-		    /* point to joint data */
-		    joint = &joints[joint_num];
-		    cubicDrain(&(joint->cubic));
-		}
-		/* clear the override limits flags */
-		emcmotInternal->overriding = 0;
-		emcmotStatus->overrideLimitMask = 0;
-		SET_MOTION_COORD_FLAG(1);
-		SET_MOTION_TELEOP_FLAG(0);
-		SET_MOTION_ERROR_FLAG(0);
-	    } else {
-		/* not in position-- don't honor mode change */
-		emcmotInternal->coordinating = 0;
-	    }
-	}
-
-	/* check entering free space mode */
-	if (!emcmotInternal->coordinating && GET_MOTION_COORD_FLAG()) {
-	    if (GET_MOTION_INPOS_FLAG()) {
-		for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-		    /* point to joint data */
-		    joint = &joints[joint_num];
-		    /* set joint planner curr_pos to current location */
-		    joint->free_tp.curr_pos = joint->pos_cmd;
-		    /* but it can stay disabled until a move is required */
-		    joint->free_tp.enable = 0;
-		}
-		SET_MOTION_COORD_FLAG(0);
-		SET_MOTION_TELEOP_FLAG(0);
-		SET_MOTION_ERROR_FLAG(0);
-	    } else {
-		/* not in position-- don't honor mode change */
-		emcmotInternal->coordinating = 1;
-	    }
-	}
-    }
-    /*! \todo FIXME - this code is temporary - eventually this function will be
-       cleaned up and simplified, and 'motion_state' will become the master
-       for this info, instead of having to gather it from several flags */
-    if (!GET_MOTION_ENABLE_FLAG()) {
-	emcmotStatus->motion_state = EMCMOT_MOTION_DISABLED;
-    } else if (GET_MOTION_TELEOP_FLAG()) {
-	emcmotStatus->motion_state = EMCMOT_MOTION_TELEOP;
-    } else if (GET_MOTION_COORD_FLAG()) {
-	emcmotStatus->motion_state = EMCMOT_MOTION_COORD;
-    } else {
-	emcmotStatus->motion_state = EMCMOT_MOTION_FREE;
-    }
-#endif
 } //set_operating_mode
 
-#ifdef MOTMOD_RUST_JOINTS
 typedef struct {
     double feed_scale, scale, acceleration_fraction;
     int joint, count;
@@ -1492,11 +975,9 @@ extern int motion_joint_wheel(emcmot_joint_t *, const RustWheelInputs *,
 static int wheel_homing_active(void) { return get_homing_is_active(); }
 static int wheel_requires_unlock(int joint) { return get_home_needs_unlock_first(joint); }
 static int wheel_synchronized_home(int joint) { return get_home_is_synchronized(joint); }
-#endif
 
 static void handle_jjogwheels(void)
 {
-#ifdef MOTMOD_RUST_JOINTS
     static int first_pass = 1;
     static const RustWheelOps ops = {
         .homing_active = wheel_homing_active,
@@ -1537,605 +1018,30 @@ static void handle_jjogwheels(void)
         }
     }
     first_pass = 0;
-#else
-    int joint_num;
-    emcmot_joint_t *joint;
-    joint_hal_t *joint_data;
-    int new_jjog_counts, delta;
-    double distance, pos, stop_dist;
-    static int first_pass = 1;	/* used to set initial conditions */
-
-    for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-        double jaccel_limit;
-	/* point to joint data */
-	joint_data = &(emcmot_hal_data->joint[joint_num]);
-	joint = &joints[joint_num];
-	if (!GET_JOINT_ACTIVE_FLAG(joint)) {
-	    /* if joint is not active, skip it */
-	    continue;
-	}
-
-        // disallow accel bogus fractions
-        if (    (*(joint_data->jjog_accel_fraction) > 1)
-             || (*(joint_data->jjog_accel_fraction) < 0) ) {
-            jaccel_limit = joint->acc_limit;
-        } else {
-            jaccel_limit = (*(joint_data->jjog_accel_fraction)) * joint->acc_limit;
-        }
-	/* get counts from jogwheel */
-	new_jjog_counts = *(joint_data->jjog_counts);
-	delta = new_jjog_counts - joint->old_jjog_counts;
-	/* save value for next time */
-	joint->old_jjog_counts = new_jjog_counts;
-	/* initialization complete */
-	if ( first_pass ) {
-	    continue;
-	}
-	/* did the wheel move? */
-	if ( delta == 0 ) {
-	    /* no, nothing to do */
-	    continue;
-	}
-        if (GET_MOTION_TELEOP_FLAG()) {
-            joint->free_tp.enable = 0;
-            return;
-        }
-	/* must be in free mode and enabled */
-	if (GET_MOTION_COORD_FLAG()) {
-	    continue;
-	}
-	if (!GET_MOTION_ENABLE_FLAG()) {
-	    continue;
-	}
-	/* the jogwheel input for this joint must be enabled */
-	if ( *(joint_data->jjog_enable) == 0 ) {
-	    continue;
-	}
-	/* must not be homing */
-	if (get_homing_is_active() ) {
-	    continue;
-	}
-	/* must not be doing a keyboard jog */
-	if (joint->kb_jjog_active) {
-	    continue;
-	}
-	if (emcmotStatus->net_feed_scale < 0.0001 ) {
-	    /* don't jog if feedhold is on or if feed override is zero */
-	    break;
-	}
-        if (get_home_needs_unlock_first(joint_num) ) {
-            reportError("Can't wheel jog locking joint_num=%d",joint_num);
-            continue;
-        }
-        if (get_home_is_synchronized(joint_num)) {
-            if (emcmotConfig->kinType == KINEMATICS_IDENTITY) {
-                rtapi_print_msg(RTAPI_MSG_ERR,
-                "Homing is REQUIRED to wheel jog requested coordinate\n"
-                "because joint (%d) home_sequence is synchronized (%d)\n"
-                ,joint_num,get_home_sequence(joint_num) );
-            } else {
-                rtapi_print_msg(RTAPI_MSG_ERR,
-                "Cannot wheel jog joint %d because home_sequence synchronized (%d)\n"
-                ,joint_num,get_home_sequence(joint_num) );
-            }
-            continue;
-        }
-	/* calculate distance to jog */
-	distance = delta * *(joint_data->jjog_scale);
-	/* check for joint already on hard limit */
-	if (distance > 0.0 && GET_JOINT_PHL_FLAG(joint)) {
-	    continue;
-	}
-	if (distance < 0.0 && GET_JOINT_NHL_FLAG(joint)) {
-	    continue;
-	}
-	/* calc target position for jog */
-	pos = joint->free_tp.pos_cmd + distance;
-	/* don't jog past limits */
-	refresh_jog_limits(joint,joint_num);
-	if (pos > joint->max_jog_limit) {
-	    continue;
-	}
-	if (pos < joint->min_jog_limit) {
-	    continue;
-	}
-	/* The default is to move exactly as far as the wheel commands,
-	   even if that move takes much longer than the wheel movement
-	   that commanded it.  Some folks prefer that the move stop as
-	   soon as the wheel does, even if that means not moving the
-	   commanded distance.  Velocity mode is for those folks.  If
-	   the command is faster than the machine can track, excess
-	   command is simply dropped. */
-	if ( *(joint_data->jjog_vel_mode) ) {
-            double v = joint->vel_limit * emcmotStatus->net_feed_scale;
-	    /* compute stopping distance at max speed */
-	    stop_dist = v * v / ( 2 * jaccel_limit);
-	    /* if commanded position leads the actual position by more
-	       than stopping distance, discard excess command */
-	    if ( pos > joint->pos_cmd + stop_dist ) {
-		pos = joint->pos_cmd + stop_dist;
-	    } else if ( pos < joint->pos_cmd - stop_dist ) {
-		pos = joint->pos_cmd - stop_dist;
-	    }
-	}
-        /* set target position and use full velocity and accel */
-        joint->free_tp.pos_cmd = pos;
-        joint->free_tp.max_vel = joint->vel_limit;
-        joint->free_tp.max_acc = jaccel_limit;
-	/* lock out other jog sources */
-	joint->wheel_jjog_active = 1;
-        /* and let it go */
-        joint->free_tp.enable = 1;
-	SET_JOINT_ERROR_FLAG(joint, 0);
-	/* clear joint homed flag(s) if we don't have forward kins.
-	   Otherwise, a transition into coordinated mode will incorrectly
-	   assume the homed position. Do all if they've all been moved
-	   since homing, otherwise just do this one */
-	clearHomes(joint_num);
-    }
-
-    // done with initialization, do the whole thing from now on
-    first_pass = 0;
-#endif
 }
 
 static void get_pos_cmds(long period)
 {
-    int joint_num, result;
-    emcmot_joint_t *joint;
-    double positions[EMCMOT_MAX_JOINTS];
-#ifndef MOTMOD_RUST_JOINTS
-    double vel_lim;
-#else
-    bool commands_ready = true;
-#endif
-
-    /* used in teleop mode to compute the max accell requested */
-    int onlimit = 0;
-    int joint_limit[EMCMOT_MAX_JOINTS][2];
-
-    /* copy joint position feedback to local array */
-    for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-	/* point to joint struct */
-	joint = &joints[joint_num];
-	/* copy coarse command */
-	positions[joint_num] = joint->coarse_pos;
-    }
-    /* if less than a full complement of joints, zero out the rest */
-    while ( joint_num < EMCMOT_MAX_JOINTS ) {
-        positions[joint_num++] = 0.0;
-    }
-
-    /* RUN MOTION CALCULATIONS: */
-
-    /* run traj planner code depending on the state */
-    switch ( emcmotStatus->motion_state) {
-    case EMCMOT_MOTION_FREE:
-	/* in free mode, each joint is planned independently */
-	/* initial value for flag, if needed it will be cleared below */
-	SET_MOTION_INPOS_FLAG(1);
-	for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-	    /* point to joint struct */
-	    joint = &joints[joint_num];
-	    if (!GET_JOINT_ACTIVE_FLAG(joint)) {
-	        /* if joint is not active, skip it */
-	        continue;
-            }
-            // extra joint is not managed herein after homing:
-            if (IS_EXTRA_JOINT(joint_num) && get_homed(joint_num)) continue;
-
-#ifdef MOTMOD_RUST_JOINTS
-            double fraction = joint->wheel_jjog_active
-                ? *emcmot_hal_data->joint[joint_num].jjog_accel_fraction : 1.0;
-            if (motion_joint_free(joint, emcmotStatus->acc, fraction, servo_period, &rust_joint)) {
-                SET_MOTION_INPOS_FLAG(0);
-                if (emcmotStatus->overrideLimitMask) {
-                    emcmotInternal->overriding = 1;
-                }
-            }
-#else
-	    if(joint->acc_limit > emcmotStatus->acc)
-		joint->acc_limit = emcmotStatus->acc;
-	    /* compute joint velocity limit */
-            if (   (emcmotStatus->motion_state != EMCMOT_MOTION_FREE)
-                && get_home_is_idle(joint_num) ) {
-                /* velocity limit = joint limit * global scale factor */
-                /* the global factor is used for feedrate override */
-                vel_lim = joint->vel_limit * emcmotStatus->net_feed_scale;
-                /* must not be greater than the joint physical limit */
-                if (vel_lim > joint->vel_limit) {
-                    vel_lim = joint->vel_limit;
-                }
-                /* set vel limit in free TP */
-               if (vel_lim < joint->free_tp.max_vel)
-                   joint->free_tp.max_vel = vel_lim;
-            } else {
-                /* except if homing, when we set free_tp max vel in do_homing */
-            }
-            /* set acc limit in free TP */
-            /* execute free TP */
-            if (joint->wheel_jjog_active) {
-                double jaccel_limit;
-                joint_hal_t *joint_data;
-                joint_data = &(emcmot_hal_data->joint[joint_num]);
-                if (    (*(joint_data->jjog_accel_fraction) > 1)
-                     || (*(joint_data->jjog_accel_fraction) < 0) ) {
-                     jaccel_limit = joint->acc_limit;
-                } else {
-                   jaccel_limit = (*(joint_data->jjog_accel_fraction)) * joint->acc_limit;
-                }
-                joint->free_tp.max_acc = jaccel_limit;
-            } else {
-                joint->free_tp.max_acc = joint->acc_limit;
-            }
-            simple_tp_update(&(joint->free_tp), servo_period );
-            /* copy free TP output to pos_cmd and coarse_pos */
-            joint->pos_cmd = joint->free_tp.curr_pos;
-            joint->vel_cmd = joint->free_tp.curr_vel;
-            //no acceleration output form simple_tp, but the pin will
-            //still show the acceleration from the interpolation.
-            //it's delayed, but that's ok during jogging or homing.
-            joint->acc_cmd = 0.0;
-            joint->coarse_pos = joint->free_tp.curr_pos;
-            /* update joint status flag and overall status flag */
-            if ( joint->free_tp.active ) {
-		/* active TP means we're moving, so not in position */
-		SET_JOINT_INPOS_FLAG(joint, 0);
-		SET_MOTION_INPOS_FLAG(0);
-		/* is any limit disabled for this move? */
-		if ( emcmotStatus->overrideLimitMask ) {
-                    emcmotInternal->overriding = 1;
-		}
-            } else {
-		SET_JOINT_INPOS_FLAG(joint, 1);
-		/* joint has stopped, so any outstanding jogs are done */
-		joint->kb_jjog_active = 0;
-		joint->wheel_jjog_active = 0;
-            }
-#endif
-	}//for loop for joints
-	/* if overriding is true and we're in position, the jog
-	   is complete, and the limits should be re-enabled */
-	if ( (emcmotInternal->overriding ) && ( GET_MOTION_INPOS_FLAG() ) ) {
-	    emcmotStatus->overrideLimitMask = 0;
-	    emcmotInternal->overriding = 0;
-	}
-	/*! \todo FIXME - this should run at the traj rate */
-	switch (emcmotConfig->kinType) {
-
-	case KINEMATICS_IDENTITY:
-	    kinematicsForward(positions, &emcmotStatus->carte_pos_cmd, &fflags, &iflags);
-	    if (get_allhomed()) {
-		emcmotStatus->carte_pos_cmd_ok = 1;
-	    } else {
-		emcmotStatus->carte_pos_cmd_ok = 0;
-	    }
-	    break;
-
-	case KINEMATICS_BOTH:
-	    if (get_allhomed()) {
-		/* is previous value suitable for use as initial guess? */
-		if (!emcmotStatus->carte_pos_cmd_ok) {
-		    /* no, use home position as initial guess */
-		    emcmotStatus->carte_pos_cmd = emcmotStatus->world_home;
-		}
-		/* calculate Cartesean position command from joint coarse pos cmd */
-		result =
-		    kinematicsForward(positions, &emcmotStatus->carte_pos_cmd, &fflags, &iflags);
-		/* check to make sure kinematics converged */
-		if (result < 0) {
-		    /* error during kinematics calculations */
-		    emcmotStatus->carte_pos_cmd_ok = 0;
-		} else {
-		    /* it worked! */
-		    emcmotStatus->carte_pos_cmd_ok = 1;
-		}
-	    } else {
-		emcmotStatus->carte_pos_cmd_ok = 0;
-	    }
-	    break;
-
-	case KINEMATICS_INVERSE_ONLY:
-	    emcmotStatus->carte_pos_cmd_ok = 0;
-	    break;
-
-	default:
-	    emcmotStatus->carte_pos_cmd_ok = 0;
-	    break;
-	}
-        /* end of FREE mode */
-	break;
-
-    case EMCMOT_MOTION_COORD:
-        axis_jog_abort_all(1);
-
-	/* check joint 0 to see if the interpolators are empty */
-	coord_cubic_active = 1;
-	while (cubicNeedNextPoint(&(joints[0].cubic))) {
-	    /* they're empty, pull next point(s) off Cartesian planner */
-	    /* run coordinated trajectory planning cycle */
-
-	    tpRunCycle(&emcmotInternal->coord_tp, period);
-            /* get new commanded traj pos */
-            tpGetPos(&emcmotInternal->coord_tp, &emcmotStatus->carte_pos_cmd);
-
-            if (axis_update_coord_with_bound(pcmd_p, servo_period)) {
-                ext_offset_coord_limit = 1;
-            } else {
-                ext_offset_coord_limit = 0;
-            }
-
-	    /* OUTPUT KINEMATICS - convert to joints in local array */
-	    result = kinematicsInverse(&emcmotStatus->carte_pos_cmd, positions,
-		&iflags, &fflags);
-#ifdef MOTMOD_RUST_JOINTS
-            if (result != 0) {
-                reportError(_("kinematicsInverse failed"));
-                SET_MOTION_ERROR_FLAG(1);
-                emcmotInternal->enabling = 0;
-                commands_ready = false;
-                break;
-            }
-            int invalid = motion_joint_queue_point(joints, positions, NO_OF_KINS_JOINTS, 0, &rust_joint);
-            if (invalid >= 0) {
-                reportError(_("kinematicsInverse gave non-finite joint location on joint %d"), invalid);
-                SET_MOTION_ERROR_FLAG(1);
-                emcmotInternal->enabling = 0;
-                commands_ready = false;
-                break;
-            }
-#else
-	    if(result == 0)
-	    {
-		/* copy to joint structures and spline them up */
-		for (joint_num = 0; joint_num < NO_OF_KINS_JOINTS; joint_num++) {
-		    if(!isfinite(positions[joint_num]))
-		    {
-                       reportError(_("kinematicsInverse gave non-finite joint location on joint %d"),
-                           joint_num);
-                       SET_MOTION_ERROR_FLAG(1);
-                       emcmotInternal->enabling = 0;
-                       break;
-		    }
-		    /* point to joint struct */
-		    joint = &joints[joint_num];
-		    joint->coarse_pos = positions[joint_num];
-		    /* spline joints up-- note that we may be adding points
-		       that fail soft limits, but we'll abort at the end of
-		       this cycle so it doesn't really matter */
-		    cubicAddPoint(&(joint->cubic), joint->coarse_pos);
-		}
-	    }
-	    else
-	    {
-	       reportError(_("kinematicsInverse failed"));
-	       SET_MOTION_ERROR_FLAG(1);
-	       emcmotInternal->enabling = 0;
-	       break;
-	    }
-#endif
-
-	    /* END OF OUTPUT KINS */
-	} // while
-	/* there is data in the interpolators */
-	/* run interpolation */
-#ifdef MOTMOD_RUST_JOINTS
-        if (commands_ready) {
-            motion_joint_interpolate(joints, NO_OF_KINS_JOINTS, &rust_joint);
-        }
-#else
-	for (joint_num = 0; joint_num < NO_OF_KINS_JOINTS; joint_num++) {
-	    /* point to joint struct */
-	    joint = &joints[joint_num];
-	    /* interpolate to get new position and velocity */
-	    joint->pos_cmd = cubicInterpolate(&(joint->cubic), 0, &(joint->vel_cmd), &(joint->acc_cmd), 0);
-	}
-#endif
-	/* report motion status */
-	SET_MOTION_INPOS_FLAG(0);
-	if (tpIsDone(&emcmotInternal->coord_tp)) {
-	    SET_MOTION_INPOS_FLAG(1);
-	}
-	break;
-
-    case EMCMOT_MOTION_TELEOP:
-        ext_offset_teleop_limit = axis_calc_motion(servo_period);
-        if (!ext_offset_teleop_limit) {
-            ext_offset_coord_limit = 0; //in case was set in prior coord motion
-        }
-
-        axis_sync_carte_pos_to_teleop_tp(+1, pcmd_p); // teleop
-
-	if ( axis_jog_is_active() ) {
-	    /* is any limit disabled for this move? */
-	    if ( emcmotStatus->overrideLimitMask ) {
-		emcmotInternal->overriding = 1;
-	    }
-	}
-
-	/* the next position then gets run through the inverse kins,
-	    to compute the next positions of the joints */
-
-	/* OUTPUT KINEMATICS - convert to joints in local array */
-	result = kinematicsInverse(&emcmotStatus->carte_pos_cmd, positions, &iflags, &fflags);
-
-#ifdef MOTMOD_RUST_JOINTS
-        if (result != 0) {
-            reportError(_("kinematicsInverse failed"));
-            SET_MOTION_ERROR_FLAG(1);
-            emcmotInternal->enabling = 0;
-            break;
-        }
-        joint_num = motion_joint_queue_point(joints, positions, NO_OF_KINS_JOINTS, 1, &rust_joint);
-        if (joint_num >= 0) {
-            reportError(_("kinematicsInverse gave non-finite joint location on joint %d"), joint_num);
-            SET_MOTION_ERROR_FLAG(1);
-            emcmotInternal->enabling = 0;
-            break;
-        }
-#else
-	/* copy to joint structures and spline them up */
-	if(result == 0)
-	{
-	    for (joint_num = 0; joint_num < NO_OF_KINS_JOINTS; joint_num++) {
-		if(!isfinite(positions[joint_num]))
-		{
-		   reportError(_("kinematicsInverse gave non-finite joint location on joint %d"),
-		         joint_num);
-		   SET_MOTION_ERROR_FLAG(1);
-		   emcmotInternal->enabling = 0;
-		   break;
-		}
-		/* point to joint struct */
-		joint = &joints[joint_num];
-		joint->coarse_pos = positions[joint_num];
-		/* spline joints up-- note that we may be adding points
-		       that fail soft limits, but we'll abort at the end of
-		       this cycle so it doesn't really matter */
-		cubicAddPoint(&(joint->cubic), joint->coarse_pos);
-		/* interpolate to get new position and velocity */
-		joint->pos_cmd = cubicInterpolate(&(joint->cubic), 0, &(joint->vel_cmd), &(joint->acc_cmd), 0);
-	    }
-	}
-	else
-	{
-	   reportError(_("kinematicsInverse failed"));
-	   SET_MOTION_ERROR_FLAG(1);
-	   emcmotInternal->enabling = 0;
-	   break;
-	}
-
-#endif
-
-	/* END OF OUTPUT KINS */
-
-	/* if overriding is true and the jog is complete, the limits should be re-enabled */
-	if ( ( emcmotInternal->overriding ) && ( !axis_jog_is_active() ) ) {
-	    emcmotStatus->overrideLimitMask = 0;
-	    emcmotInternal->overriding = 0;
-	}
-
-	/* end of teleop mode */
-
-	break;
-
-    case EMCMOT_MOTION_DISABLED:
-	/* set position commands to match feedbacks, this avoids
-	   disturbances and/or following errors when enabling */
-	emcmotStatus->carte_pos_cmd = emcmotStatus->carte_pos_fb;
-#ifdef MOTMOD_RUST_JOINTS
-        motion_joint_hold_feedback(joints, ALL_JOINTS, &rust_joint);
-#else
-	for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-	    /* point to joint struct */
-	    joint = &joints[joint_num];
-	    /* save old command */
-	    joint->pos_cmd = joint->pos_fb;
-	    /* set joint velocity and acceleration to zero */
-	    joint->vel_cmd = 0.0;
-	    joint->acc_cmd = 0.0;
-	}
-#endif
-
-	break;
-    default:
-	break;
-    }
-    /* check command against soft limits */
-    /* This is a backup check, it should be impossible to command
-	a move outside the soft limits.  However there is at least
-	two cases that isn't caught upstream:
-	1) if an arc has both endpoints inside the limits, but the curve extends outside,
-	2) if homing params are wrong then after homing joint pos_cmd are outside,
-	the upstream checks will pass it.
-    */
-    for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-	/* point to joint data */
-	joint = &joints[joint_num];
-	
-	/* Zero values */
-	joint_limit[joint_num][0] = 0;
-	joint_limit[joint_num][1] = 0;
-	
-	/* skip inactive or unhomed axes */
-	if ((!GET_JOINT_ACTIVE_FLAG(joint)) || (!get_homed(joint_num))) {
-	    continue;
-        }
-
-#ifdef MOTMOD_RUST_JOINTS
-        int limit = motion_joint_soft_limit(joint, &rust_joint);
-        if (limit != 0) {
-            joint_limit[joint_num][limit > 0] = 1;
-            onlimit = 1;
-        }
-#else
-	/* check for soft limits */
-	if (joint->pos_cmd > joint->max_pos_limit + 0.000000000001) {
-	    joint_limit[joint_num][1] = 1;
-            onlimit = 1;
-        }
-        else if (joint->pos_cmd < joint->min_pos_limit - 0.000000000001) {
-	    joint_limit[joint_num][0] = 1;
-            onlimit = 1;
-        }
-#endif
-    }
-    if ( onlimit ) {
-	if ( ! emcmotStatus->on_soft_limit ) {
-        /* Unexpectedly hit a joint soft limit.
-        ** Possible causes:
-        **  1) a joint positional limit was reduced by an INI halpin
-        **     (like ini.N.max_limit) -- undetected by trajectory planning
-        **     including simple_tp
-        **  2) issues like https://github.com/LinuxCNC/linuxcnc/issues/80
-        **  3) kins module misbehavior
-        **  4) poorly tuned servo motion (not detected by ferror settings)
-        **
-        ** Non-identity kins can often be switched to joint mode to recover
-        ** using the '$' shortcut provided by the gui.
-        ** Guis may not provide a means to recover for identity kins except
-        ** by unhoming/jogging/rehoming.  (For trivkins, using kinstype=both
-        ** can be used as a workaround).
-        **
-        */
-	    for (joint_num = 0; joint_num < emcmotConfig->numJoints; joint_num++) {
-	        if (joint_limit[joint_num][0] == 1) {
-                    joint = &joints[joint_num];
-                    reportError(_("Exceeded NEGATIVE soft limit (%.5f) on joint %d\n"),
-                                  joint->min_pos_limit, joint_num);
-                    if (emcmotConfig->kinType == KINEMATICS_IDENTITY) {
-                        reportError(_("Joint must be unhomed, jogged into limits, rehomed"));
-                    } else {
-                        reportError(_("Hint: switch to joint mode to jog off soft limit"));
-                    }
-                } else if (joint_limit[joint_num][1] == 1) {
-                    joint = &joints[joint_num];
-                    reportError(_("Exceeded POSITIVE soft limit (%.5f) on joint %d\n"),
-                                  joint->max_pos_limit,joint_num);
-                    if (emcmotConfig->kinType == KINEMATICS_IDENTITY) {
-                        reportError(_("Joint must be unhomed, jogged into limits, rehomed"));
-                    } else {
-                        reportError(_("Hint: switch to joint mode to jog off soft limit"));
-                    }
-                }
-	    }
-	    SET_MOTION_ERROR_FLAG(1);
-	    emcmotStatus->on_soft_limit = 1;
-	}
-    } else {
-	emcmotStatus->on_soft_limit = 0;
-    }
-    if (   emcmotInternal->teleoperating
-        && GET_MOTION_TELEOP_FLAG()
-        && emcmotStatus->on_soft_limit ) {
-        SET_MOTION_ERROR_FLAG(1);
-        axis_jog_abort_all(1);
-    }
-    if (ext_offset_teleop_limit || ext_offset_coord_limit) {
-        *(emcmot_hal_data->eoffset_limited) = 1;
-    } else {
-        *(emcmot_hal_data->eoffset_limited) = 0;
-    }
+    const RustPositionState state = {
+        .cartesian = cartesian_state(),
+        .joints = joints,
+        .count = ALL_JOINTS,
+        .kinematics_count = NO_OF_KINS_JOINTS,
+        .flags = &emcmotStatus->motionFlag,
+        .enabling = &emcmotInternal->enabling,
+        .teleoperating = emcmotInternal->teleoperating,
+        .state = emcmotStatus->motion_state,
+        .on_soft_limit = &emcmotStatus->on_soft_limit,
+        .overriding = &emcmotInternal->overriding,
+        .override_mask = &emcmotStatus->overrideLimitMask,
+        .coord_cubic_active = &coord_cubic_active,
+        .coord_offset_limit = &ext_offset_coord_limit,
+        .teleop_offset_limit = &ext_offset_teleop_limit,
+        .offset_limited = emcmot_hal_data->eoffset_limited,
+        .acceleration = emcmotStatus->acc,
+        .servo_period = servo_period,
+    };
+    motion_position_cycle(&state, &rust_position_ops, &rust_joint, period);
 } // get_pos_cmds()
 
 /* NOTES:  These notes are just my understanding of how things work.
@@ -2228,175 +1134,6 @@ Their exact contents and meaning are as follows:
 
 */
 
-#ifndef MOTMOD_RUST_JOINTS
-static void joint_compensate_c(emcmot_joint_t *joint, double period, double feed_scale)
-{
-    emcmot_comp_t *comp;
-    double dpos, a_max, v_max, v, s_to_go, ds_stop, ds_vel, ds_acc, dv_acc;
-	/* point to compensation data */
-	comp = &(joint->comp);
-	if ( comp->entries > 0 ) {
-	    /* there is data in the comp table, use it */
-	    /* first make sure we're in the right spot in the table */
-	    while ( joint->pos_cmd < comp->entry->nominal ) {
-		comp->entry--;
-	    }
-	    while ( joint->pos_cmd >= (comp->entry+1)->nominal ) {
-		comp->entry++;
-	    }
-	    /* now interpolate */
-	    dpos = joint->pos_cmd - comp->entry->nominal;
-	    if (joint->vel_cmd > 0.0) {
-	        /* moving "up". apply forward screw comp */
-		joint->backlash_corr = comp->entry->fwd_trim +
-					comp->entry->fwd_slope * dpos;
-	    } else if (joint->vel_cmd < 0.0) {
-	        /* moving "down". apply reverse screw comp */
-		joint->backlash_corr = comp->entry->rev_trim +
-					comp->entry->rev_slope * dpos;
-	    } else {
-		/* not moving, use whatever was there before */
-	    }
-	} else {
-	    /* no compensation data, just use +/- 1/2 of backlash */
-	    /** FIXME: this can actually be removed - if the user space code
-		sends a single compensation entry with any nominal value,
-		and with fwd_trim = +0.5 times the backlash value, and
-		rev_trim = -0.5 times backlash, the above screw comp code
-		will give exactly the same result as this code. */
-	    /* determine which way the compensation should be applied */
-	    if (joint->vel_cmd > 0.0) {
-	        /* moving "up". apply positive backlash comp */
-		joint->backlash_corr = 0.5 * joint->backlash;
-	    } else if (joint->vel_cmd < 0.0) {
-	        /* moving "down". apply negative backlash comp */
-		joint->backlash_corr = -0.5 * joint->backlash;
-	    } else {
-		/* not moving, use whatever was there before */
-	    }
-	}
-	/* at this point, the correction has been computed, but
-	   the value may make abrupt jumps on direction reversal */
-    /*
-     * 07/09/2005 - S-curve implementation by Bas Laarhoven
-     *
-     * Implementation:
-     *   Generate a ramped velocity profile for backlash or screw error comp.
-     *   The velocity is ramped up to the maximum speed setting (if possible),
-     *   using the maximum acceleration setting.
-     *   At the end, the speed is ramped dowm using the same acceleration.
-     *   The algorithm keeps looking ahead. Depending on the distance to go,
-     *   the speed is increased, kept constant or decreased.
-     *
-     * Limitations:
-     *   Since the compensation adds up to the normal movement, total
-     *   acceleration and total velocity may exceed maximum settings!
-     *   Currently this is limited to 150% by implementation.
-     *   To fix this, the calculations in get_pos_cmd should include
-     *   information from the backlash correction. This makes things
-     *   rather complicated and it might be better to implement the
-     *   backlash compensation at another place to prevent this kind
-     *   of interaction.
-     *   More testing under different circumstances will show if this
-     *   needs a more complicate solution.
-     *   For now this implementation seems to generate smoother
-     *   movements and less following errors than the original code.
-     */
-
-	/* Limit maximum acceleration and velocity 'overshoot'
-	 * to 150% of the maximum settings.
-	 * The TP and backlash shouldn't use more than 100%
-	 * (together) but this requires some interaction that
-	 * isn't implemented yet.
-	 */
-        v_max = 0.5 * joint->vel_limit * feed_scale;
-        a_max = 0.5 * joint->acc_limit;
-        v = joint->backlash_vel;
-        if (joint->backlash_corr >= joint->backlash_filt) {
-            s_to_go = joint->backlash_corr - joint->backlash_filt; /* abs val */
-            if (s_to_go > 0) {
-                // off target, need to move
-                ds_vel  = v * period;           /* abs val */
-                dv_acc  = a_max * period;       /* abs val */
-                ds_stop = 0.5 * (v + dv_acc) *
-		                (v + dv_acc) / a_max; /* abs val */
-                if (s_to_go <= ds_stop + ds_vel) {
-                    // ramp down
-                    if (v > dv_acc) {
-                        // decellerate one period
-                        ds_acc = 0.5 * dv_acc * period; /* abs val */
-                        joint->backlash_vel  -= dv_acc;
-                        joint->backlash_filt += ds_vel - ds_acc;
-                    } else {
-                        // last step to target
-                        joint->backlash_vel  = 0.0;
-                        joint->backlash_filt = joint->backlash_corr;
-                    }
-                } else {
-                    if (v + dv_acc > v_max) {
-                        dv_acc = v_max - v;                /* abs val */
-                    }
-                    ds_acc  = 0.5 * dv_acc * period; /* abs val */
-                    ds_stop = 0.5 * (v + dv_acc) *
-                                    (v + dv_acc) / a_max;  /* abs val */
-                    if (s_to_go > ds_stop + ds_vel + ds_acc) {
-                        // ramp up
-                       joint->backlash_vel  += dv_acc;
-                       joint->backlash_filt += ds_vel + ds_acc;
-                    } else {
-                       // constant velocity
-                       joint->backlash_filt += ds_vel;
-                    }
-                }
-            } else if (s_to_go < 0) {
-                // safely handle overshoot (should not occur)
-               joint->backlash_vel = 0.0;
-               joint->backlash_filt = joint->backlash_corr;
-            }
-        } else {  /* joint->backlash_corr < 0.0 */
-            s_to_go = joint->backlash_filt - joint->backlash_corr; /* abs val */
-            if (s_to_go > 0) {
-                // off target, need to move
-                ds_vel  = -v * period;          /* abs val */
-                dv_acc  = a_max * period;       /* abs val */
-                ds_stop = 0.5 * (v - dv_acc) *
-			        (v - dv_acc) / a_max; /* abs val */
-                if (s_to_go <= ds_stop + ds_vel) {
-                    // ramp down
-                    if (-v > dv_acc) {
-                        // decellerate one period
-                        ds_acc = 0.5 * dv_acc * period; /* abs val */
-                        joint->backlash_vel  += dv_acc;   /* decrease */
-                        joint->backlash_filt -= ds_vel - ds_acc;
-                    } else {
-                        // last step to target
-                        joint->backlash_vel = 0.0;
-                        joint->backlash_filt = joint->backlash_corr;
-                    }
-                } else {
-                    if (-v + dv_acc > v_max) {
-                        dv_acc = v_max + v;               /* abs val */
-                    }
-                    ds_acc = 0.5 * dv_acc * period; /* abs val */
-                    ds_stop = 0.5 * (v - dv_acc) *
-                                    (v - dv_acc) / a_max; /* abs val */
-                    if (s_to_go > ds_stop + ds_vel + ds_acc) {
-                        // ramp up
-                        joint->backlash_vel  -= dv_acc;   /* increase */
-                        joint->backlash_filt -= ds_vel + ds_acc;
-                    } else {
-                        // constant velocity
-                        joint->backlash_filt -= ds_vel;
-                    }
-                }
-            } else if (s_to_go < 0) {
-                // safely handle overshoot (should not occur)
-                joint->backlash_vel = 0.0;
-                joint->backlash_filt = joint->backlash_corr;
-            }
-        }
-}
-#endif
 
 static void compute_screw_comp(void)
 {
@@ -2405,12 +1142,8 @@ static void compute_screw_comp(void)
         if (!GET_JOINT_ACTIVE_FLAG(joint)) {
             continue;
         }
-#ifdef MOTMOD_RUST_JOINTS
         motion_joint_compensate(joint, &joint->comp, servo_period,
                 emcmotStatus->net_feed_scale, &rust_joint_io);
-#else
-        joint_compensate_c(joint, servo_period, emcmotStatus->net_feed_scale);
-#endif
     }
 }
 
@@ -2421,10 +1154,32 @@ static void compute_screw_comp(void)
    halscope and halmeter for debugging.
 */
 
+typedef struct {
+    double upm, ipm, ips, mmpm, mmps;
+} RustFeedOutput;
+
+extern RustFeedOutput motion_feed_output(int, int, double, double);
+extern double motion_motor_command(double, double, double);
+extern double motion_free_velocity(const emcmot_joint_t *, size_t, const RustJointFields *);
+extern void motion_publish_joint(const emcmot_joint_t *, emcmot_joint_status_t *, bool, bool,
+        const RustJointFields *, const RustJointIoFields *);
+extern void motion_publish_step(int *, int *, int, int, void (*)(void));
+
+_Static_assert(EMC_MOTION_TYPE_FEED == 2 && EMC_MOTION_TYPE_ARC == 3, "Rust feed output types");
+_Static_assert(offsetof(emcmot_joint_status_t, homed) == 2
+        && offsetof(emcmot_joint_status_t, homing) == 3
+        && offsetof(emcmot_joint_status_t, max_ferror) ==
+            offsetof(emcmot_joint_status_t, pos_cmd) + 10 * sizeof(double),
+        "Rust joint status layout");
+
+static void status_pause_trajectory(void)
+{
+    tpPause(&emcmotInternal->coord_tp);
+}
+
 static void output_to_hal(void)
 {
     int joint_num, spindle_num;
-    double inch_mult;
     emcmot_joint_t *joint;
     joint_hal_t *joint_data;
     static int old_motion_index[EMCMOT_MAX_SPINDLES] = {0};
@@ -2438,64 +1193,18 @@ static void output_to_hal(void)
     *(emcmot_hal_data->coord_error) = GET_MOTION_ERROR_FLAG();
     *(emcmot_hal_data->on_soft_limit) = emcmotStatus->on_soft_limit;
 
-    switch (emcmotStatus->motionType) {
-        case EMC_MOTION_TYPE_FEED: //fall thru
-        case EMC_MOTION_TYPE_ARC:
-            if (emcmotStatus->tag.packed_flags & 1 << GM_FLAG_UNITS) {
-                inch_mult = 1;
-            } else {
-                inch_mult = 1 / 25.4;
-            }
-            *(emcmot_hal_data->feed_upm) = emcmotStatus->tag.fields_float[GM_FIELD_FLOAT_FEED]
-                                         * emcmotStatus->net_feed_scale;
-            *(emcmot_hal_data->feed_inches_per_minute) = *emcmot_hal_data->feed_upm * inch_mult;
-            *(emcmot_hal_data->feed_inches_per_second) = *emcmot_hal_data->feed_inches_per_minute / 60;
-            *(emcmot_hal_data->feed_mm_per_minute) = *emcmot_hal_data->feed_inches_per_minute * 25.4;
-            *(emcmot_hal_data->feed_mm_per_second) = *emcmot_hal_data->feed_mm_per_minute / 60;
-            break;
-        default:
-            *(emcmot_hal_data->feed_upm) = 0;
-            *(emcmot_hal_data->feed_inches_per_minute) = 0;
-            *(emcmot_hal_data->feed_inches_per_second) = 0;
-            *(emcmot_hal_data->feed_mm_per_minute) = 0;
-            *(emcmot_hal_data->feed_mm_per_second) = 0;
-    }
+    RustFeedOutput feed = motion_feed_output(emcmotStatus->motionType,
+            !!(emcmotStatus->tag.packed_flags & (1 << GM_FLAG_UNITS)),
+            emcmotStatus->tag.fields_float[GM_FIELD_FLOAT_FEED], emcmotStatus->net_feed_scale);
+    *emcmot_hal_data->feed_upm = feed.upm;
+    *emcmot_hal_data->feed_inches_per_minute = feed.ipm;
+    *emcmot_hal_data->feed_inches_per_second = feed.ips;
+    *emcmot_hal_data->feed_mm_per_minute = feed.mmpm;
+    *emcmot_hal_data->feed_mm_per_second = feed.mmps;
 
     for (spindle_num = 0; spindle_num < emcmotConfig->numSpindles; spindle_num++){
-        double speed;
-		if(emcmotStatus->spindle_status[spindle_num].css_factor) {
-			double denom = fabs(emcmotStatus->spindle_status[spindle_num].xoffset
-								- emcmotStatus->carte_pos_cmd.tran.x);
-			double maxpositive;
-			if(denom > 0) speed = emcmotStatus->spindle_status[spindle_num].css_factor / denom;
-			else speed = emcmotStatus->spindle_status[spindle_num].speed;
-
-			speed = speed * emcmotStatus->spindle_status[spindle_num].net_scale;
-				maxpositive = fabs(emcmotStatus->spindle_status[spindle_num].speed);
-				// cap speed to G96 D...
-				if(speed < -maxpositive)
-					speed = -maxpositive;
-				if(speed > maxpositive)
-					speed = maxpositive;
-		} else {
-			speed = emcmotStatus->spindle_status[spindle_num].speed *
-					emcmotStatus->spindle_status[spindle_num].net_scale;
-		}
-
-        // Limit to spindle velocity limits
-        if (speed > 0){
-            if (speed > emcmotStatus->spindle_status[spindle_num].max_pos_speed) {
-                speed = emcmotStatus->spindle_status[spindle_num].max_pos_speed;
-            } else if (speed < emcmotStatus->spindle_status[spindle_num].min_pos_speed) {
-                speed = emcmotStatus->spindle_status[spindle_num].min_pos_speed;
-            }
-        } else if (speed < 0) {
-            if (speed < emcmotStatus->spindle_status[spindle_num].min_neg_speed) {
-                speed = emcmotStatus->spindle_status[spindle_num].min_neg_speed;
-            } else if (speed > emcmotStatus->spindle_status[spindle_num].max_neg_speed) {
-                speed = emcmotStatus->spindle_status[spindle_num].max_neg_speed;
-            }
-        }
+        double speed = motion_spindle_output(&emcmotStatus->spindle_status[spindle_num],
+                emcmotStatus->carte_pos_cmd.tran.x);
 
 	*(emcmot_hal_data->spindle[spindle_num].spindle_speed_out) = speed;
 	*(emcmot_hal_data->spindle[spindle_num].spindle_speed_out_rps) = speed/60.;
@@ -2523,15 +1232,8 @@ static void output_to_hal(void)
         emcmotStatus->current_vel = (*emcmot_hal_data->current_vel) = axis_get_compound_velocity();
         *(emcmot_hal_data->requested_vel) = 0.0;
     } else {
-        int i;
-        double v2 = 0.0;
-        for(i=0; i < ALL_JOINTS; i++)
-            if(GET_JOINT_ACTIVE_FLAG(&(joints[i])) && joints[i].free_tp.active)
-                v2 += joints[i].vel_cmd * joints[i].vel_cmd;
-        if(v2 > 0.0)
-            emcmotStatus->current_vel = (*emcmot_hal_data->current_vel) = sqrt(v2);
-        else
-            emcmotStatus->current_vel = (*emcmot_hal_data->current_vel) = 0.0;
+        emcmotStatus->current_vel = motion_free_velocity(joints, ALL_JOINTS, &rust_joint);
+        *emcmot_hal_data->current_vel = emcmotStatus->current_vel;
         *(emcmot_hal_data->requested_vel) = 0.0;
     }
 
@@ -2551,16 +1253,12 @@ static void output_to_hal(void)
 
     /* two way handshaking for the spindle encoder */
     for (spindle_num = 0; spindle_num < emcmotConfig->numSpindles; spindle_num++){
-		if(emcmotStatus->spindle_status[spindle_num].spindle_index_enable
-				&& !old_motion_index[spindle_num]) {
-			*emcmot_hal_data->spindle[spindle_num].spindle_index_enable = 1;
-			rtapi_print_msg(RTAPI_MSG_DBG, "setting index-enable on spindle %d\n", spindle_num);
-		}
-
-		if(!*emcmot_hal_data->spindle[spindle_num].spindle_index_enable
-				&& old_hal_index[spindle_num]) {
-			emcmotStatus->spindle_status[spindle_num].spindle_index_enable = 0;
-		}
+        unsigned int index = motion_spindle_index(
+                emcmotStatus->spindle_status[spindle_num].spindle_index_enable,
+                *emcmot_hal_data->spindle[spindle_num].spindle_index_enable,
+                old_motion_index[spindle_num], old_hal_index[spindle_num]);
+        if (index & 1) *emcmot_hal_data->spindle[spindle_num].spindle_index_enable = 1;
+        if (index & 2) emcmotStatus->spindle_status[spindle_num].spindle_index_enable = 0;
 
 		old_motion_index[spindle_num] =
 				emcmotStatus->spindle_status[spindle_num].spindle_index_enable;
@@ -2585,8 +1283,7 @@ static void output_to_hal(void)
 	joint_data = &(emcmot_hal_data->joint[joint_num]);
 
 	/* apply backlash and motor offset to output */
-	joint->motor_pos_cmd =
-	    joint->pos_cmd + joint->backlash_filt + joint->motor_offset;
+        joint->motor_pos_cmd = motion_motor_command(joint->pos_cmd, joint->backlash_filt, joint->motor_offset);
 	/* point to HAL data */
 	/* write to HAL pins */
 	*(joint_data->motor_offset) = joint->motor_offset;
@@ -2667,20 +1364,8 @@ static void update_status(void)
 	    old_joint_flags[joint_num] = joint->flag;
 	}
 #endif
-	joint_status->flag = joint->flag;
-	joint_status->homing = get_homing(joint_num);
-	joint_status->homed  = get_homed(joint_num);
-	joint_status->pos_cmd = joint->pos_cmd;
-	joint_status->pos_fb = joint->pos_fb;
-	joint_status->vel_cmd = joint->vel_cmd;
-	joint_status->acc_cmd = joint->acc_cmd;
-	joint_status->ferror = joint->ferror;
-	joint_status->ferror_high_mark = joint->ferror_high_mark;
-	joint_status->backlash = joint->backlash;
-	joint_status->max_pos_limit = joint->max_pos_limit;
-	joint_status->min_pos_limit = joint->min_pos_limit;
-	joint_status->min_ferror = joint->min_ferror;
-	joint_status->max_ferror = joint->max_ferror;
+        motion_publish_joint(joint, joint_status, get_homed(joint_num), get_homing(joint_num),
+                &rust_joint, &rust_joint_io);
     }
     if (get_allhomed()) {
         *emcmot_hal_data->is_all_homed = 1;
@@ -2743,11 +1428,8 @@ static void update_status(void)
     /* check to see if we should pause in order to implement
        single emcmotStatus->stepping */
 
-    if (emcmotStatus->stepping && emcmotInternal->idForStep != emcmotStatus->id) {
-      tpPause(&emcmotInternal->coord_tp);
-      emcmotStatus->stepping = 0;
-      emcmotStatus->paused = 1;
-    }
+    motion_publish_step(&emcmotStatus->stepping, &emcmotStatus->paused, emcmotInternal->idForStep,
+            emcmotStatus->id, status_pause_trajectory);
 #ifdef WATCH_FLAGS
     /*! \todo FIXME - this is for debugging */
     if ( old_motion_flag != emcmotStatus->motionFlag ) {

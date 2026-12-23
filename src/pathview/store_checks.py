@@ -34,7 +34,7 @@ class Reference:
 def methods():
     s=ast.parse((folder/'glcanon.py').read_text(encoding='utf8'))
     cls=next(n for n in s.body if isinstance(n,ast.ClassDef) and n.name=='GLCanon')
-    names={'unrotate_preview','draw_lines','calc_extents','straight_arcsegments'}
+    names={'unrotate_preview','draw_lines','calc_extents','straight_arcsegments','tool_offset'}
     mod=ast.Module(body=[f for f in cls.body if isinstance(f,ast.FunctionDef) and f.name in names],type_ignores=[])
     def draw(geo,rows,select):
         assert isinstance(rows,list)
@@ -91,6 +91,92 @@ class Check(unittest.TestCase):
                 self.assertLessEqual(result,gcode.MIN_ERROR,seq)
             self.assertGreater(len(stock.moves),1024)
             self.assertEqual(stock.moves,batched.moves)
+
+    @unittest.skipUnless(native and os.getenv("PV_TEST_GCODE"), "requires built LinuxCNC gcode")
+    def test_preview_arcs_match_c_reference(self):
+        import gcode
+        import tempfile
+        from rs274.glcanon import GLCanon
+
+        class Canon(GLCanon):
+            def __init__(self, parameter):
+                super().__init__({}, "XYZABCUVW")
+                self.parameter_file = str(parameter)
+                self.reference = []
+
+            def get_axis_mask(self): return 511
+            def get_external_length_units(self): return 1.0
+            def get_external_angular_units(self): return 1.0
+            def get_block_delete(self): return False
+            def get_tool(self, index): return (-1,) + (0.,)*12 + (0,)
+
+            def arc_feed(self, *params):
+                points = gcode.arc_to_segments(self, *params, self.arcdivision)
+                self.reference.append((self.lineno, self.lo, points))
+                super().arc_feed(*params)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            program = path/"arcs.ngc"
+            program.write_text(
+                "G21 G90 G17\nG10 L2 P1 X3 Y-1 R23\nG54\n"
+                "G0 X1 Y0 Z0\nG3 X0 Y1 Z0.5 I-1 J0 F60\n"
+                "G18 G0 X1 Z0\nG2 X-1 Z0 I-1 K0 Y0.5\n"
+                "G19 G0 Y1 Z0\nG3 Y0 Z1 J-1 K0 X0.25\n"
+                "G17 G0 X1 Y0 Z0\nG2 I-1 J0 P2\nM2\n"
+            )
+            canon = Canon(path/"test.var")
+            result, seq = gcode.parse(str(program), canon, "G21", "G90")
+            self.assertLessEqual(result, gcode.MIN_ERROR, seq)
+            self.assertEqual(len(canon.reference), 4)
+            canon.calc_extents()
+            rows = iter(canon.arcfeed)
+            for line, start, points in canon.reference:
+                for expected in points:
+                    actual = next(rows)
+                    self.assertEqual(actual[0], line)
+                    for point, reference in zip(actual[1:3], (start, expected)):
+                        for value, target in zip(point, reference):
+                            self.assertAlmostEqual(value, target, places=13)
+                    start = expected
+            self.assertIsNone(next(rows, None))
+
+    @unittest.skipUnless(native and os.getenv("PV_TEST_GCODE"), "requires built LinuxCNC gcode")
+    def test_worker_loads_rust_arcs_and_foam_metadata(self):
+        import tempfile
+        import gcode
+        from rs274.glcanon import GLCanon
+        from rs274.interpret import StatMixin, empty_spindle_data
+        from rs274.pv_async import Job
+
+        class Canon(GLCanon, StatMixin):
+            def __init__(self):
+                GLCanon.__init__(self, {"dwell": (1., 0., 0.)}, "XYZUV", is_foam=1)
+                StatMixin.__init__(self, SimpleNamespace(
+                    tool_table=[empty_spindle_data], axis_mask=199, linear_units=1.,
+                    angular_units=1., block_delete=False), 0)
+                self.arcdivision = 16
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            program = path/"foam.ngc"
+            program.write_text(
+                "G21 G90 G17\nG10 L2 P1 R30\nG54\n"
+                "(PREVIEW,XY_Z_POS,5)\n(PREVIEW,UV_Z_POS,25)\n"
+                "(PREVIEW,notify,Ready)\nG0 X1 Y0\nG3 X0 Y1 I-1 J0 F60\nG4 P0.1\nM2\n"
+            )
+            stock = Canon()
+            stock.parameter_file = str(path/"stock.var")
+            result, seq = gcode.parse(str(program), stock, "G21", "G90")
+            self.assertLessEqual(result, gcode.MIN_ERROR, seq)
+            stock.calc_extents()
+            worker = Job(Canon(), program, None, ("G21", "G90")).future.result(timeout=15)
+            self.assertEqual(list(worker.arcfeed), list(stock.arcfeed))
+            self.assertEqual(worker.dwells, stock.dwells)
+            self.assertEqual(worker.rotation_cos, stock.rotation_cos)
+            self.assertEqual(worker.min_extents, stock.min_extents)
+            self.assertEqual(worker.max_extents, stock.max_extents)
+            self.assertEqual(worker.notify_message, "Ready")
 
     @unittest.skipUnless(native, "requires Rust block import")
     def test_worker_blocks(self):
@@ -157,6 +243,12 @@ class Check(unittest.TestCase):
         stock=SimpleNamespace(feed=expected,traverse=list(c.traverse),arcfeed=list(c.arcfeed),dwell_time=.3)
         for x,y in zip(pv.metrics(c,3.),pv.program_metrics(stock,3.)):
             self.assertTrue(math.isclose(x,y,rel_tol=1e-12))
+
+    def test_tool_offset_uses_the_independent_c_axis(self):
+        canon = SimpleNamespace(lo=(0.,) * 9, xo=0., yo=0., zo=0., ao=0.,
+                                bo=2., co=8., uo=0., vo=0., wo=0.)
+        env["tool_offset"](canon, 0., 0., 0., 0., 3., 12., 0., 0., 0.)
+        self.assertEqual(canon.lo[4:6], (-1., -4.))
 
     def test_chunks(self):
         a=pv.Segments(lib)

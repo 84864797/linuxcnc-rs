@@ -14,6 +14,22 @@ from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
 
+Point = C.c_double * 9
+
+
+class Arc(C.Structure):
+    _fields_ = [(name, C.c_double * 9) for name in ("start", "g5x", "g92")] + [
+        ("rotation", C.c_double * 2), ("end", C.c_double * 9),
+        ("center", C.c_double * 2), ("length_units", C.c_double),
+        ("plane", C.c_int), ("turns", C.c_int), ("division", C.c_int),
+    ]
+
+
+class Dwell(C.Structure):
+    _fields_ = [("line", C.c_int), ("plane", C.c_int), ("position", C.c_double * 3),
+                ("color", C.c_double * 3)]
+
+
 LIMIT = 4096
 FULL = struct.Struct("=q22d")
 LINKED = struct.Struct("=q72x13d")
@@ -43,6 +59,18 @@ def backend():
         ]:
             func = getattr(lib, name)
             func.argtypes, func.restype = args, result
+        if hasattr(lib, "pv_arc"):
+            lib.pv_arc.argtypes = [C.POINTER(Arc), ptr, size]
+            lib.pv_arc.restype = size
+        if hasattr(lib, "pv_draw_geometry"):
+            lib.pv_draw_geometry.argtypes = [ptr, C.c_int, C.c_char_p, size, ptr, C.c_uint, C.c_int]
+            lib.pv_draw_geometry.restype = C.c_int
+        if hasattr(lib, "pv_highlight"):
+            lib.pv_highlight.argtypes = [ptr, C.c_int64, C.c_char_p, size, ptr, C.c_uint, C.c_int, ptr]
+            lib.pv_highlight.restype = None
+        if hasattr(lib, "pv_draw_dwells"):
+            lib.pv_draw_dwells.argtypes = [ptr, size, C.c_double, C.c_int, C.c_int]
+            lib.pv_draw_dwells.restype = None
         if hasattr(lib, "pv_draw_xyz"):
             lib.pv_draw_xyz.argtypes = [ptr, C.c_int]
             lib.pv_draw_xyz.restype = C.c_int
@@ -135,19 +163,24 @@ class Segments(Sequence):
 
     def append_chain(self, line, start, ends, rate, offset):
         """Pack only the points once. Rust supplies shared endpoints and modal data."""
-        if self.rapid or not hasattr(self.lib, "pv_chain") or not isinstance(ends, (tuple, list)):
+        native = isinstance(ends, C.Array) and ends._type_ is Point
+        if self.rapid or not hasattr(self.lib, "pv_chain") or not (native or isinstance(ends, (tuple, list))):
             return False
         if not -(1 << 63) <= line < (1 << 63):
             raise OverflowError("PathView line number")
-        if len(start) != 9 or len(offset) != 3 or any(len(p) != 9 for p in ends):
+        if len(start) != 9 or len(offset) != 3 or (not native and any(len(p) != 9 for p in ends)):
             raise ValueError("Expected 9-axis endpoints and XYZ offset")
         modal = (C.c_double * 4)(rate, *offset)
         pos = 0
         while pos < len(ends):
             count = min(LIMIT - self.pending, len(ends) - pos)
-            part = ends[pos:pos+count]
             points = (C.c_double * (9*(count+1)))()
-            struct.pack_into("=%dd" % len(points), points, 0, *chain(start, chain.from_iterable(part)))
+            if native:
+                POINT.pack_into(points, 0, *start)
+                C.memmove(C.byref(points, POINT.size), C.byref(ends, pos*POINT.size), count*POINT.size)
+            else:
+                part = ends[pos:pos+count]
+                struct.pack_into("=%dd" % len(points), points, 0, *chain(start, chain.from_iterable(part)))
             if self.raw is None:
                 self.raw = (C.c_uint64 * (23*LIMIT))()
             dst = C.byref(self.raw, self.pending * FULL.size)
@@ -156,7 +189,7 @@ class Segments(Sequence):
             self.pending += count
             self.total += count
             pos += count
-            start = part[-1]
+            start = tuple(ends[pos-1])
             self._previous = start
             if self.pending == LIMIT:
                 self._flush()
@@ -214,11 +247,20 @@ class Segments(Sequence):
             t = b.fmt.unpack_from(b._buf,(i-self.starts[k])*b.fmt.size)
         return unpack(t,self.rapid)
 
-    def batches(self, geometry=None, selection=False):
+    def batches(self, geometry=None, selection=False, rotation=None):
         self._join()
-        direct = self.native_draw if geometry in ("XYZ", "ZYX", "WVUCBAZYX") else None
+        identity = geometry in ("XYZ", "ZYX") or (
+            geometry == "WVUCBAZYX" and (rotation is None or not rotation[2]))
+        direct = self.native_draw if identity else None
+        general = getattr(self.lib, "pv_draw_geometry", None) if self.native_draw and rotation is not None else None
+        if general:
+            encoded = geometry.encode("utf8")
+            offsets, mask, respect = rotation
+            origin = (C.c_double * 3)(*offsets)
         for b in self.blocks:
             if direct and b.fmt is XYZ and direct(b.ptr, int(selection)):
+                continue
+            if general and general(b.ptr, int(selection), encoded, len(encoded), origin, mask, respect):
                 continue
             yield [unpack(t,self.rapid) for t in b.fmt.iter_unpack(b._buf)]
         if self.pending:
@@ -227,6 +269,20 @@ class Segments(Sequence):
     def __iter__(self):
         for batch in self.batches():
             yield from batch
+
+    def highlight(self, line, geometry, rotation, sums):
+        if not (self.native_draw and rotation is not None and hasattr(self.lib, "pv_highlight")):
+            return self.matching(line)
+        if line is None or not -(1 << 63) <= line < (1 << 63):
+            return ()
+        self._join()
+        angles = geometry.encode("utf8")
+        offsets, mask, respect = rotation
+        origin = (C.c_double * 3)(*offsets)
+        for block in self.blocks:
+            self.lib.pv_highlight(block.ptr, line, angles, len(angles), origin, mask, respect, sums)
+        pending = (self[i] for i in range(self.total-self.pending, self.total))
+        return (row for row in pending if row[0] == line)
 
     def matching(self,line):
         if line is None:
@@ -280,6 +336,44 @@ def linear(canon, rapid, payload):
     canon.lo = tuple(cursor)
     if not rapid:
         canon.first_move = False
+
+
+def draw_dwells(group, rows, alpha, selection, lathe):
+    if not isinstance(group, Segments) or not group.native_draw or not hasattr(group.lib, "pv_draw_dwells"):
+        return False
+    if any(not -(1 << 31) <= row[0] < (1 << 31) for row in rows):
+        return False
+    records = (Dwell * len(rows))()
+    for index, (line, color, x, y, z, plane) in enumerate(rows):
+        records[index] = Dwell(line, plane, (C.c_double * 3)(x, y, z), (C.c_double * 3)(*color))
+    group.lib.pv_draw_dwells(records, len(rows), alpha, selection, lathe)
+    return True
+
+
+def highlight_sums():
+    return (C.c_double * 4)()
+
+
+def arc_points(canon, x, y, cx, cy, turns, z, a, b, c, u, v, w):
+    group = canon.arcfeed
+    if (not isinstance(group, Segments) or not hasattr(group.lib, "pv_arc")
+            or not hasattr(canon, "get_external_length_units")):
+        return None
+
+    def offsets(prefix):
+        return (C.c_double * 9)(*(getattr(canon, prefix+axis) for axis in "xyzabcuvw"))
+
+    arc = Arc((C.c_double * 9)(*canon.lo), offsets("g5x_offset_"), offsets("g92_offset_"),
+              (C.c_double * 2)(getattr(canon, "rotation_cos", 1.), getattr(canon, "rotation_sin", 0.)),
+              (C.c_double * 9)(x, y, z, a, b, c, u, v, w), (C.c_double * 2)(cx, cy),
+              canon.get_external_length_units(), canon.plane, turns, canon.arcdivision)
+    count = group.lib.pv_arc(C.byref(arc), None, 0)
+    if not count:
+        raise ValueError("Invalid preview arc")
+    points = (Point * count)()
+    if group.lib.pv_arc(C.byref(arc), points, count) != count:
+        raise RuntimeError("PathView arc generation failed")
+    return points
 
 
 def program_metrics(canon, speed):

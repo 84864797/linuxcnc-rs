@@ -64,3 +64,5 @@ docs/help/zh_CN/*
 configs/**/*.tbl.bak
 configs/**/halshow.preferences
 /src/target/
+
+/dist/

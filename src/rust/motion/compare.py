@@ -25,7 +25,8 @@ with tempfile.TemporaryDirectory() as td:
         exe = work/(name+".exe")
         subprocess.run([*cmd,*map(str, files),*link,"-lm","-o",str(exe)],check=True)
         return subprocess.check_output([str(exe)])
-    expected = run("stock", src/"emc/motion/simple_tp.c",src/"emc/kinematics/cubic.c")
+    baseline = Path(os.environ["LINUXCNC_REFERENCE_SRC"])
+    expected = run("stock", baseline/"emc/motion/simple_tp.c",baseline/"emc/kinematics/cubic.c")
     actual = run("rust",obj)
     if expected != actual:
         for i,(a,b) in enumerate(zip(expected.splitlines(),actual.splitlines())):
@@ -35,7 +36,7 @@ with tempfile.TemporaryDirectory() as td:
     print(len(actual.splitlines()), "cycles matched, including motion and cubic outputs")
 
     if sys.platform.startswith("linux"):
-        control = (src / "emc/motion/control.c").read_text()
+        control = (baseline / "emc/motion/control.c").read_text()
         stock_functions = []
         for name in ("joint_feedback_c", "joint_compensate_c"):
             match = re.search(rf"^static void {name}\(.*?^}}", control, re.M | re.S)

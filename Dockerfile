@@ -13,7 +13,7 @@ ENV PATH=/home/build/.cargo/bin:$PATH
 RUN curl -fsSL https://sh.rustup.rs -o /tmp/linuxcnc-rustup.sh && \
     sh /tmp/linuxcnc-rustup.sh -y --no-modify-path --profile minimal --default-toolchain "$(cat rust-toolchain)" && \
     rm /tmp/linuxcnc-rustup.sh
-RUN bash packaging/linuxcnc-rs/package.sh && mkdir ../out && cp ../linuxcnc-rs_*.deb ../store-benchmark.json ../out/ && cp /tmp/linuxcnc-rs-source.tar.gz ../out/linuxcnc-rs-source.tar.gz
+RUN bash packaging/linuxcnc-rs/package.sh && mkdir ../out && cp dist/linuxcnc-rs_*.deb ../out/ && cp /tmp/linuxcnc-rs-source.tar.gz ../out/linuxcnc-rs-source.tar.gz
 FROM debian:bookworm AS verify
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get -y --no-install-recommends install linuxcnc-uspace

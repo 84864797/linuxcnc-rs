@@ -17,6 +17,8 @@ from rs274 import pv_store
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="preview-reader")
 _groups = ("traverse", "feed", "arcfeed")
 _header = struct.Struct("=II")
+_result_fields = ("g5x_offset_x", "g5x_offset_y", "dwell_time", "tool_list",
+                  "foam_z", "foam_w", "lineno", "notify", "notify_message")
 
 
 def dump(canon, stream):
@@ -59,7 +61,8 @@ def worker(folder):
 
     req = json.loads((folder/"request.json").read_text(encoding="utf8"))
     stat = SimpleNamespace(**req["stat"])
-    c = Canon(req["colors"], req["geometry"])
+    c = Canon(req["colors"], req["geometry"], req["foam"])
+    c.arcdivision = req["arcdivision"]
     interpret.StatMixin.__init__(c, stat, req["random"])
     interpret.tool_in_spindle = req["spindle"]
     c.parameter_file = str(folder/"linuxcnc.var")
@@ -72,9 +75,9 @@ def worker(folder):
     else:
         with (folder/"moves.bin").open("wb") as stream:
             dump(c, stream)
-        meta = {k: getattr(c,k) for k in ("rotation_xy", "g5x_offset_x", "g5x_offset_y",
-                "dwell_time", "dwells", "tool_list", "foam_z", "foam_w", "lo", "lineno")}
-        meta["gcodes"] = list(c.state.gcodes)
+        meta = {key: getattr(c, key) for key in _result_fields}
+        meta.update(rotation_xy=c.rotation_xy, dwells=c.dwells, lo=c.lo,
+                    gcodes=list(getattr(getattr(c, "state", None), "gcodes", ())))
     (folder/"result.json").write_text(json.dumps(meta), encoding="utf8")
 
 
@@ -84,8 +87,9 @@ class Job:
         stat = {k:getattr(canon.s,k) for k in
                 ("axis_mask","angular_units","linear_units","block_delete")}
         stat["tool_table"] = [tuple(t) for t in canon.tools]
-        self.request = json.dumps(dict(filename=filename, codes=codes, colors=canon.colors,
-            geometry=canon.geometry, random=canon.random, stat=stat, spindle=interpret.tool_in_spindle))
+        self.request = json.dumps(dict(filename=os.fspath(filename), codes=codes, colors=canon.colors,
+            geometry=canon.geometry, foam=canon.is_foam, arcdivision=canon.arcdivision,
+            random=canon.random, stat=stat, spindle=interpret.tool_in_spindle))
         self.cancelled = threading.Event()
         self.future = _pool.submit(self.read, canon, filename, parameter)
 
@@ -116,9 +120,9 @@ class Job:
                 restore(canon, stream)
             canon.state = SimpleNamespace(gcodes=tuple(meta["gcodes"]))
             canon.dwells[:] = [(n,tuple(color),*coords) for n,color,*coords in meta["dwells"]]
-            for key in ("rotation_xy","g5x_offset_x","g5x_offset_y","dwell_time",
-                        "tool_list","foam_z","foam_w","lineno"):
-                setattr(canon,key,meta[key])
+            canon.set_xy_rotation(meta["rotation_xy"])
+            for key in _result_fields:
+                setattr(canon, key, meta[key])
             canon.lo = tuple(meta["lo"])
             canon.calc_extents()
             with open(filename, "rb") as f:

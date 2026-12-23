@@ -28,7 +28,6 @@ import os
 import re
 import sys
 import time
-from functools import reduce
 
 def minmax(*args):
     return min(*args), max(*args)
@@ -187,7 +186,8 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
         if isinstance(lines, pv_store.Segments):
             # Rust draws compatible blocks in order. Only fallback blocks
             # become Python lists for the legacy C++ geometry code.
-            for batch in lines.batches(geometry or self.geometry, for_selection):
+            rotation = getattr(linuxcnc, "gui_preview_rotation", lambda: None)()
+            for batch in lines.batches(geometry or self.geometry, for_selection, rotation):
                 linuxcnc.draw_lines(geometry or self.geometry, batch, for_selection)
             return
         return linuxcnc.draw_lines(geometry or self.geometry, lines, for_selection)
@@ -212,7 +212,9 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
             self.draw_lines(lines, for_selection, j)
 
     def draw_dwells(self, dwells, alpha, for_selection, j0=0):
-        return linuxcnc.draw_dwells(self.geometry, dwells, alpha, for_selection, self.is_lathe())
+        lathe = self.is_lathe()
+        if not pv_store.draw_dwells(self.feed, dwells, alpha, for_selection, lathe):
+            return linuxcnc.draw_dwells(self.geometry, dwells, alpha, for_selection, lathe)
 
     def calc_extents(self):
         for group in (self.traverse, self.feed, self.arcfeed):
@@ -285,7 +287,7 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
     def tool_offset(self, xo, yo, zo, ao, bo, co, uo, vo, wo):
         self.first_move = True
         x, y, z, a, b, c, u, v, w = self.lo
-        self.lo = (x - xo + self.xo, y - yo + self.yo, z - zo + self.zo, a - ao + self.ao, b - bo + self.bo, c - bo + self.bo,
+        self.lo = (x - xo + self.xo, y - yo + self.yo, z - zo + self.zo, a - ao + self.ao, b - bo + self.bo, c - co + self.co,
           u - uo + self.uo, v - vo + self.vo, w - wo + self.wo)
         self.xo = xo
         self.yo = yo
@@ -330,7 +332,12 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
         self.first_move = False
         self.in_arc = True
         try:
-            ArcsToSegmentsMixin.arc_feed(self, *args)
+            native = self.straight_arcsegments == GLCanon.straight_arcsegments.__get__(self)
+            points = pv_store.arc_points(self, *args) if native else None
+            if points is None:
+                ArcsToSegmentsMixin.arc_feed(self, *args)
+            else:
+                self.straight_arcsegments(points)
         finally:
             self.in_arc = False
 
@@ -344,9 +351,10 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
         if (isinstance(self.arcfeed, pv_store.Segments) and append == self.arcfeed.append
                 and self.arcfeed.append_chain(lineno, lo, segs, feedrate, to)):
             if segs:
-                self.lo = segs[-1]
+                self.lo = tuple(segs[-1])
             return
-        for l in segs:
+        for pt in segs:
+            l = tuple(pt)
             append((lineno, lo, l, feedrate, to))
             lo = l
         self.lo = lo
@@ -375,29 +383,30 @@ class GLCanon(Translated, ArcsToSegmentsMixin):
         c = self.colors['selected']
         glColor3f(*c)
         glBegin(GL_LINES)
-        coords = []
-        for line in pv_store.matches(self.traverse, lineno):
-            linuxcnc.line9(geometry, line[1], line[2])
-            coords.append(line[1][:3])
-            coords.append(line[2][:3])
-        for line in pv_store.matches(self.arcfeed, lineno):
-            linuxcnc.line9(geometry, line[1], line[2])
-            coords.append(line[1][:3])
-            coords.append(line[2][:3])
-        for line in pv_store.matches(self.feed, lineno):
-            linuxcnc.line9(geometry, line[1], line[2])
-            coords.append(line[1][:3])
-            coords.append(line[2][:3])
+        sums = pv_store.highlight_sums()
+        rotation = getattr(linuxcnc, "gui_preview_rotation", lambda: None)()
+
+        def add(point):
+            for axis in range(3):
+                sums[axis] += point[axis]
+            sums[3] += 1
+
+        for group in (self.traverse, self.arcfeed, self.feed):
+            matches = (group.highlight(lineno, geometry, rotation, sums)
+                       if isinstance(group, pv_store.Segments) else pv_store.matches(group, lineno))
+            for line in matches:
+                linuxcnc.line9(geometry, line[1], line[2])
+                add(line[1])
+                add(line[2])
         glEnd()
         for line in self.dwells:
-            if line[0] != lineno: continue
+            if line[0] != lineno:
+                continue
             self.draw_dwells([(line[0], c) + line[2:]], 2, 0)
-            coords.append(line[2:5])
+            add(line[2:5])
         glLineWidth(1)
-        if coords:
-            x = reduce(lambda x,y:x+y, [c[0] for c in coords]) / len(coords)
-            y = reduce(lambda x,y:x+y, [c[1] for c in coords]) / len(coords)
-            z = reduce(lambda x,y:x+y, [c[2] for c in coords]) / len(coords)
+        if sums[3]:
+            x, y, z = (sums[axis] / sums[3] for axis in range(3))
         else:
             x = (self.min_extents[0] + self.max_extents[0])/2
             y = (self.min_extents[1] + self.max_extents[1])/2

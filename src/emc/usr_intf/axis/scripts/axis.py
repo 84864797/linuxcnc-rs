@@ -93,7 +93,7 @@ class AxisPreferences(cp):
 
     def __init__(self):
         cp.__init__(self)
-        self.fn = os.path.expanduser("~/.axis_preferences")
+        self.fn = os.path.expanduser(os.environ.get("AXIS_PREFERENCES") or "~/.axis_preferences")
         self.read(self.fn)
 
     def getpref(self, option, default=False, type=bool):

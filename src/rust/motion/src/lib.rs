@@ -3,15 +3,21 @@
 //! The update loop uses no heap, locks, logging or OS calls.
 #![cfg_attr(not(test), no_std)]
 #![allow(non_snake_case)]
+mod admission;
 mod axis;
 mod cubic;
 mod command;
+mod config;
 mod feed;
+mod jog;
 mod joint;
 mod joint_io;
 mod mode;
+mod output;
+mod position;
 mod probe;
 mod servo;
+mod spindle;
 mod wheel;
 pub use cubic::*;
 

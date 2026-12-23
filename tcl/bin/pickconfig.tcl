@@ -28,6 +28,15 @@ exec wish "$0" "$@"
 # Load the linuxcnc.tcl file, which defines variables for various useful paths
 source [file join [file dirname [info script]] .. linuxcnc.tcl]
 
+set ::rs_picker [expr {$argc == 2 && [lindex $argv 0] eq "--rs-config-dir"}]
+set ::picker_rcfile ~/.linuxcncrc
+if {$::rs_picker} {
+    set rs_configs [file normalize [lindex $argv 1]]
+    set ::picker_rcfile [file join [file dirname $rs_configs] .linuxcncrc]
+    set linuxcnc::CONFIG_DIR [list $rs_configs]
+    set linuxcnc::USER_CONFIG_DIR $rs_configs
+}
+
 set logo [linuxcnc::image_search linuxcnc-wizard]
 image create photo machinelogo
 
@@ -59,6 +68,9 @@ set ::make_flat_user_dirs  1 ;# 0 ==> hierarchical
 
 # start on this node if no ~/.linuxcncrc:
 set ::default_start_node sim/axis/axis.ini
+if {$::rs_picker} {
+    set ::default_start_node AXIS-SIM/sim.ini
+}
 
 # exclude directories that should never be offered
 set ::exclude_list [list common]
@@ -100,7 +112,7 @@ proc initialize_config {} {
         exit
         destroy .
     } else {
-        if {[catch {open ~/.linuxcncrc} programin]} {
+        if {[catch {open $::picker_rcfile} programin]} {
             return 
         } else {
             set rcstring [read $programin]
@@ -155,7 +167,11 @@ proc title {node} {
   } else {
     set txt ""
   }
-  wm title . "[msgcat::mc "LinuxCNC Configuration Selector"] $txt"
+  set caption [msgcat::mc "LinuxCNC Configuration Selector"]
+  if {$::rs_picker} {
+    set caption [string map {LinuxCNC LinuxCNC-RS} $caption]
+  }
+  wm title . "$caption $txt"
 }
 
 proc find_usable_nodes {startdir} {
@@ -235,13 +251,10 @@ proc ok_to_copy_config {filename} {
 # called when user clicks tree node
 proc node_clicked {} {
 
-    set node [$::tree selection get]
+    set node [lindex [$::tree selection get] 0]
     set ::selected_node $node
     title $node
     if {$node == ""} return
-    set node [lindex $node 0]
-
-    $::tree selection set $node
     $::tree see $node
 
     set readme ""
@@ -322,7 +335,7 @@ set ::sampleconfigs [lindex $::configs_dir_list end] ;# last item
 # known directory defined by: linuxcnc::LINUXCNC_AUX_ExAMPLES
 set aux_examples $linuxcnc::LINUXCNC_AUX_EXAMPLES
 set ::aux_dir_list {}
-if [file isdirectory $aux_examples] {
+if {!$::rs_picker && [file isdirectory $aux_examples]} {
     foreach auxdir [glob $aux_examples/*] {
         puts stderr "pickconfig: installed aux examples: $auxdir"
         lappend ::configs_dir_list $auxdir
@@ -332,7 +345,7 @@ if [file isdirectory $aux_examples] {
 # user may specify auxiliary config directories using the environmental
 # variable LINUXCNC_AUX_CONFIGS (a colon (:) separated path)
 # This is useful for testing auxiliary apps without using a deb install
-if [info exists ::env(LINUXCNC_AUX_CONFIGS)] {
+if {!$::rs_picker && [info exists ::env(LINUXCNC_AUX_CONFIGS)]} {
     foreach auxdir [split $::env(LINUXCNC_AUX_CONFIGS) :] {
         if {   [file isdirectory $auxdir] \
             && [file readable $auxdir] } {
@@ -383,6 +396,9 @@ proc SW { args } {
 set f1 [ frame $top.f1 ]
 
 set message [msgcat::mc "Welcome to LinuxCNC.\n\nSelect a machine configuration from the list on the left.\nDetails about the selected configuration will appear in the display on the right.\nClick 'OK' to run the selected configuration"]
+if {$::rs_picker} {
+    set message [string map {LinuxCNC LinuxCNC-RS} $message]
+}
 
 set lbl [ label $f1.lbl -text $message -justify left -padx 15 -pady 10 -wraplength 600 ]
 pack $lbl -anchor w
@@ -834,7 +850,7 @@ if [catch {
 }
 # update and enable commands after initial setup of tree
 update
-set ::selected_node [$::tree selection get]
+set ::selected_node [lindex [$::tree selection get] 0]
 title $::selected_node
 $::tree configure \
         -closecmd {after cancel treeclose; after idle treeclose} \
@@ -865,7 +881,7 @@ proc make_shortcut {inifile} {
 }
 
 set make_shortcut 0
-if {[file isdir $::desktopdir]} {
+if {!$::rs_picker && [file isdir $::desktopdir]} {
     checkbutton $f5.c -variable make_shortcut \
                       -text [msgcat::mc "Create Desktop Shortcut"] \
                       -state normal
@@ -891,11 +907,11 @@ while {1} {
         # test for ~/.linuxcncrc file and modify if needed.
         # or make this file and add the var.
 
-        if {[file exists ~/.linuxcncrc]} {
+        if {[file exists $::picker_rcfile]} {
             if {$::inifile == $::last_ini} {
                 exit
             } else {
-                if {[catch {open ~/.linuxcncrc} programin]} {
+                if {[catch {open $::picker_rcfile} programin]} {
                     return 
                 } else {
                     set rcstring [read $programin]
@@ -903,8 +919,8 @@ while {1} {
                 }
                 set ret [setVal $rcstring PICKCONFIG LAST_CONFIG $::inifile ]
                 catch {file copy -force $name $name.bak}
-                if {[catch {open ~/.linuxcncrc w} fileout]} {
-                    puts stdout [msgcat::mc "can't save %s" ~/.linuxcncrc ]
+                if {[catch {open $::picker_rcfile w} fileout]} {
+                    puts stderr [msgcat::mc "can't save %s" $::picker_rcfile]
                     exit
                 }
                 puts $fileout $ret
@@ -914,8 +930,8 @@ while {1} {
         }
         set newfilestring "# .linuxcncrc is a startup configuration file for LinuxCNC. \n# format is INI like. \n# \[SECTION_NAME\] \n# VARNAME = varvalue \n# where section name is the name of the system writing to this file \n\n# written by pickconfig.tcl \n\[PICKCONFIG\]\nLAST_CONFIG = $::inifile\n"
                 
-        if {[catch {open ~/.linuxcncrc w+} fileout]} {
-            puts stderr [msgcat::mc "can't save %s" ~/.linuxcncrc ]
+        if {[catch {open $::picker_rcfile w+} fileout]} {
+            puts stderr [msgcat::mc "can't save %s" $::picker_rcfile]
             exit
         }
 

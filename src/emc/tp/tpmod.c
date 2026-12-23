@@ -1,8 +1,8 @@
 /*
 **Notes:
-**  1) This rtapi_app_main() creates a minimal component (tpmod)
+**  1) This rtapi_app_main() creates a minimal component (tpmod_rust)
 **     allowing use with:
-**     'halcmd loadrt tpmod' (loads module: tpmod.so)
+**     'halcmd loadrt tpmod_rust' (loads module: tpmod_rust.so)
 **  2) tp.c, tc.c,...,etc provide all functions required by
 **     subsequent load of motmod
 */
@@ -28,11 +28,7 @@ int rtapi_app_main(void)
 #endif
 
     char* emsg;
-#ifdef TPMOD_RUST_PROFILE
     tpmod_id = hal_init("tpmod_rust");
-#else
-    tpmod_id = hal_init("tpmod");
-#endif
     if (tpmod_id < 0) {emsg="hal_init()"; goto error;}
 
     hal_ready(tpmod_id);
