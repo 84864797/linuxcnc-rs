@@ -179,14 +179,12 @@ liblinuxcnchal = library('linuxcnchal',
 liblinuxcnchal_dep = declare_dependency(include_directories : hal_inc,
     link_with : liblinuxcnchal)
 
-libtp = static_library('tp', 
-  tp_srcs,
-  include_directories : [ tp_inc, motion_inc, kinematics_inc], 
-  dependencies : [libposemath_dep, libemcpose_dep, libulapi_dep, liblinuxcnchal_dep]
-)
-libtp_dep = declare_dependency(include_directories : tp_inc,
-    link_with : libtp)
-
+# The standalone blendmath tests call the same C ABI from a Rust object.
+tp_math = custom_target('tp_math',
+  input : 'src/rust/planner/src/parallel.rs',
+  output : 'tp_math.o',
+  command : [find_program('rustc'), '--edition=2021', '--crate-type=lib',
+             '--emit=obj', '-Cpanic=abort', '-O', '@INPUT@', '-o', '@OUTPUT@'])
 tp_test_files = [
   'test_blendmath',
   ]
@@ -194,7 +192,8 @@ foreach n : tp_test_files
   
 test(n, executable(n,
   join_paths('unit_tests/tp', n+'.c'),
-  dependencies : [m_dep, libposemath_dep, libtp_dep],
+  tp_math,
+  dependencies : [m_dep, libposemath_dep],
   include_directories : [ tp_unit_test_inc, unit_test_inc ],
   ))
 

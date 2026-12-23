@@ -10,8 +10,16 @@ const VELOCITY_EPSILON: f64 = 1e-8;
 
 impl Cycle<'_> {
     pub(super) unsafe fn pose(&self, record: Record) -> Result<Pose, i32> {
+        self.pose_at(record, 0)
+    }
+
+    pub(super) unsafe fn pose_at(&self, record: Record, which: i32) -> Result<Pose, i32> {
+        let f = &self.ops.fields;
         let mut pose = [0.; 9];
-        let rc = (self.ops.get_pose)(record, 0, &mut pose);
+        let rc = crate::geometry::planner_pose(
+            read(record, f.motion), which, read(record, f.progress), read(record, f.target),
+            record.add(f.geometry).cast(), pose.as_mut_ptr().cast(),
+        );
         if rc == 0 { Ok(pose) } else { Err(rc) }
     }
 

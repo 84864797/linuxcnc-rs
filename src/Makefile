@@ -1237,15 +1237,8 @@ obj-m += homemod.o
 homemod-objs := emc/motion/homemod.o
 homemod-objs += emc/motion/homing.o
 
-obj-m += tpmod.o
-tpmod-objs := emc/tp/tpmod.o
-tpmod-objs += emc/tp/tc.o
-tpmod-objs += emc/tp/tp.o
-tpmod-objs += emc/tp/spherical_arc.o
-tpmod-objs += emc/tp/blendmath.o
-tpmod-objs += emc/nml_intf/emcpose.o
-tpmod-objs += libnml/posemath/_posemath.o
-tpmod-objs += libnml/posemath/sincos.o $(MATHSTUB)
+obj-m += tpmod_rust.o
+tpmod_rust-objs := emc/tp/tpmod.o emc/tp/tp.o
 
 TORTOBJS = $(foreach file,$($(patsubst %.o,%,$(1))-objs), objects/rt$(file))
 ifeq ($(BUILD_SYS),uspace)
@@ -1253,7 +1246,7 @@ EXTRA_CFLAGS += -fPIC -Os
 RTOBJS := $(sort $(foreach mod,$(obj-m),$(call TORTOBJS,$(mod))))
 RTDEPS := $(sort $(RTOBJS:.o=.d))
 
-modules: $(patsubst %.o,../rtlib/%.so,$(filter-out tpmod.o,$(obj-m))) ../rtlib/tpmod_rust.so
+modules: $(patsubst %.o,../rtlib/%.so,$(obj-m))
 ../rtlib/%.so:
 	$(ECHO) Linking $@
 	$(Q)ld -d -r -o objects/$*.tmp $^
@@ -1276,6 +1269,7 @@ $(sort $(RTOBJS)) : objects/rt%.o : %.c
 		$< -o $@
 include rust/planner/tpmod/module.mk
 include rust/motion/module.mk
+include rust/homing/module.mk
 else
 .PHONY: rust-planner
 rust-planner:

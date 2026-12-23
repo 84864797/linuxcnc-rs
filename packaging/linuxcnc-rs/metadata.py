@@ -56,7 +56,7 @@ if __name__=="__main__":
     paths=audit(stage)
     relations=deps(Path("debian/control").read_text(),shared(stage))
     (stage/"DEBIAN/control").write_text(f"""Package: {NAME}
-Version: 2.9.10+rs2
+Version: 2.9.10+rs3
 Architecture: {sys.argv[2]}
 Maintainer: LinuxCNC-RS Development <linuxcnc-rs@localhost>
 Section: misc

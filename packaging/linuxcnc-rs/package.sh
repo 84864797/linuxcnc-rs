@@ -28,7 +28,7 @@ cp -a configs "$private/share/doc/linuxcnc/examples/sample-configs"
 install -m644 debian/copyright "$private/share/doc/linuxcnc/copyright"
 test -x "$private/bin/linuxcnc"
 test -x "$private/bin/rtapi_app"
-for module in tpmod_rust motmod; do
+for module in tpmod_rust motmod homemod; do
     test -n "$(find "$private/lib" -name "$module.so" -print -quit)"
 done
 test -f "$private/lib/python/rs274/libpathview_cache.so"

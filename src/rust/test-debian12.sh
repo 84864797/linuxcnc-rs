@@ -22,6 +22,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/src/target}"
 mkdir -p "$CARGO_TARGET_DIR"
 cargo test --locked --offline --manifest-path src/Cargo.toml
 if [ -n "${LINUXCNC_REFERENCE_SRC:-}" ]; then
+    sh src/rust/homing/compare.sh
     python3 src/rust/motion/compare.py
     python3 src/rust/planner/compare.py
 fi

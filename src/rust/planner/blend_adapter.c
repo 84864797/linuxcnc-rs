@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// The offline reference uses the original names. Only the private tpmod build
-// redirects references from tp.o and blendmath.o via GNU ld --wrap.
-#ifdef TPMOD_RUST_BLEND
-#define tcFindBlendTolerance __wrap_tcFindBlendTolerance
-#define blendComputeParameters __wrap_blendComputeParameters
-#define blendCheckConsume __wrap_blendCheckConsume
-#define blendLineArcPostProcess __wrap_blendLineArcPostProcess
-#define blendArcLinePostProcess __wrap_blendArcLinePostProcess
-#define blendArcArcPostProcess __wrap_blendArcArcPostProcess
-#endif
+// C ABI used by the optional differential tests.
 #include "tc.h"
 #include "blendmath.h"
 #include "blend_adapter.h"
@@ -96,28 +87,3 @@ int blendArcArcPostProcess(BlendPoints3 *out,const BlendPoints3 *in,BlendParamet
         const BlendGeom3 *g,const PmCircle *a,const PmCircle *b) {
     return trim_pair(out,p,g,2);
 }
-
-#ifdef TPMOD_RUST_BLEND
-extern int planner_spiral_fit(const PmCircle *, SpiralArcLengthFit *);
-extern int planner_circle_angle(const PmCircle *, const SpiralArcLengthFit *, double, double *);
-extern int planner_circle_point(const PmCircle *, double, PmCartesian *);
-// This object is linked after the call-site rewrite, so the original
-// function names still refer to the C implementations here.
-int __wrap_findSpiralArcLengthFit(const PmCircle *circle, SpiralArcLengthFit *fit) {
-    if (planner_spiral_fit(circle, fit) == 0) return TP_ERR_OK;
-    // Keep the original diagnostic and output contract for invalid fits.
-    return findSpiralArcLengthFit(circle, fit);
-}
-
-int __wrap_pmCircleAngleFromProgress(const PmCircle *circle, const SpiralArcLengthFit *fit,
-                                     double progress, double *angle) {
-    if (planner_circle_angle(circle, fit, progress, angle) == 0) return TP_ERR_OK;
-    // Keep the C diagnostics and return semantics for invalid fits.
-    return pmCircleAngleFromProgress(circle, fit, progress, angle);
-}
-
-int __wrap_pmCirclePoint(const PmCircle *circle, double angle, PmCartesian *point) {
-    if (planner_circle_point(circle, angle, point) == 0) return pmErrno = PM_OK;
-    return pmCirclePoint(circle, angle, point);
-}
-#endif

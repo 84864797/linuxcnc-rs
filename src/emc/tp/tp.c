@@ -67,7 +67,6 @@ typedef struct {
 } PlannerMoveRequest;
 static int tpEnqueueRust(TP_STRUCT *, TC_STRUCT *, const PlannerMoveRequest *);
 
-
 // FIXME: turn off this feature, which causes blends between rapids to
 // use the feed override instead of the rapid override
 #undef TP_SHOW_BLENDS
@@ -122,29 +121,6 @@ void tpMotData(emcmot_status_t *pstatus
 }
 //=========================================================
 
-/** static function primitives (ugly but less of a pain than moving code around)*/
-
-#ifdef TC_DEBUG
-STATIC inline double tpGetMaxTargetVel(TP_STRUCT const * const tp, TC_STRUCT const * const tc);
-#endif
-
-/**
- * @section tpcheck Internal state check functions.
- * These functions compartmentalize some of the messy state checks.
- * Hopefully this makes changes easier to track as much of the churn will be on small functions.
- */
-
-
-/**
- * @section tpgetset Internal Get/Set functions
- * @brief Calculation / status functions for commonly used values.
- * These functions return the "actual" values of things like a trajectory
- * segment's feed override, while taking into account the status of tp itself.
- */
-
-
-
-
 STATIC int tpGetMachineAccelBounds(PmCartesian  * const acc_bound) {
     if (!acc_bound) {
         return TP_ERR_FAIL;
@@ -156,7 +132,6 @@ STATIC int tpGetMachineAccelBounds(PmCartesian  * const acc_bound) {
     return TP_ERR_OK;
 }
 
-
 STATIC int tpGetMachineVelBounds(PmCartesian  * const vel_bound) {
     if (!vel_bound) {
         return TP_ERR_FAIL;
@@ -167,134 +142,6 @@ STATIC int tpGetMachineVelBounds(PmCartesian  * const vel_bound) {
     vel_bound->z = _axis_get_vel_limit(2); //2==>z
     return TP_ERR_OK;
 }
-
-
-#ifdef TC_DEBUG
-/**
- * Get a segment's feed scale based on the current planner state and emcmotStatus.
- * @note depends on emcmotStatus for system information.
- */
-STATIC double tpGetFeedScale(TP_STRUCT const * const tp,
-        TC_STRUCT const * const tc) {
-    if (!tc) {
-        return 0.0;
-    }
-    //All reasons to disable feed override go here
-    bool pausing = tp->pausing && (tc->synchronized == TC_SYNC_NONE || tc->synchronized == TC_SYNC_VELOCITY);
-    bool aborting = tp->aborting;
-    if (pausing)  {
-        tc_debug_print("pausing\n");
-        return 0.0;
-    } else if (aborting) {
-        tc_debug_print("aborting\n");
-        return 0.0;
-    } else if (tc->synchronized == TC_SYNC_POSITION ) {
-        return 1.0;
-    } else if (tc->is_blending) {
-        //KLUDGE: Don't allow feed override to keep blending from overruning max velocity
-        return fmin(emcmotStatus->net_feed_scale, 1.0);
-    } else {
-        return emcmotStatus->net_feed_scale;
-    }
-}
-
-
-/**
- * Get target velocity for a tc based on the trajectory planner state.
- * This gives the requested velocity, capped by the segments maximum velocity.
- */
-STATIC inline double tpGetRealTargetVel(TP_STRUCT const * const tp,
-        TC_STRUCT const * const tc) {
-
-    if (!tc) {
-        return 0.0;
-    }
-    // Start with the scaled target velocity based on the current feed scale
-    double v_target = tc->synchronized ? tc->target_vel : tc->reqvel;
-
-    // Get the maximum allowed target velocity, and make sure we're below it
-    return fmin(v_target * tpGetFeedScale(tp,tc), tpGetMaxTargetVel(tp, tc));
-}
-
-
-STATIC inline double getMaxFeedScale(TC_STRUCT const * tc)
-{
-    //All reasons to disable feed override go here
-    if (tc && tc->synchronized == TC_SYNC_POSITION ) {
-        return 1.0;
-    } else {
-        return emcmotConfig->maxFeedScale;
-    }
-}
-
-
-/**
- * Get the worst-case target velocity for a segment based on the trajectory planner state.
- * Note that this factors in the user-specified velocity limit.
- */
-STATIC inline double tpGetMaxTargetVel(TP_STRUCT const * const tp, TC_STRUCT const * const tc)
-{
-    double max_scale = emcmotConfig->maxFeedScale;
-    if (tc->is_blending) {
-        //KLUDGE: Don't allow feed override to keep blending from overruning max velocity
-        max_scale = fmin(max_scale, 1.0);
-    }
-    double v_max_target = tcGetMaxTargetVel(tc, max_scale);
-
-    /* Check if the cartesian velocity limit applies and clip the maximum
-     * velocity. The vLimit is from the max velocity slider, and should
-     * restrict the maximum velocity during non-synced moves and velocity
-     * synchronization. However, position-synced moves have the target velocity
-     * computed in the TP, so it would disrupt position tracking to apply this
-     * limit here.
-     */
-    if (!tcPureRotaryCheck(tc) && (tc->synchronized != TC_SYNC_POSITION)){
-        /*tc_debug_print("Cartesian velocity limit active\n");*/
-        v_max_target = fmin(v_max_target, tp->vLimit);
-    }
-
-    return v_max_target;
-}
-
-
-/**
- * Get final velocity for a tc based on the trajectory planner state.
- * This function factors in the feed override and TC limits. It clamps the
- * final velocity to the maximum velocity and the next segment's target velocity
- */
-STATIC inline double tpGetRealFinalVel(TP_STRUCT const * const tp,
-        TC_STRUCT const * const tc, TC_STRUCT const * const nexttc) {
-    /* If we're stepping, then it doesn't matter what the optimization says, we want to end at a stop.
-     * If the term_cond gets changed out from under us, detect this and force final velocity to zero
-     */
-
-    if (emcmotStatus->stepping || tc->term_cond != TC_TERM_COND_TANGENT || tp->reverse_run) {
-        return 0.0;
-    }
-
-    // Get target velocities for this segment and next segment
-    double v_target_this = tpGetRealTargetVel(tp, tc);
-    double v_target_next = 0.0;
-    if (nexttc) {
-        v_target_next = tpGetRealTargetVel(tp, nexttc);
-    }
-
-    tc_debug_print("v_target_next = %f\n",v_target_next);
-    // Limit final velocity to minimum of this and next target velocities
-    double v_target = fmin(v_target_this, v_target_next);
-    return fmin(tc->finalvel, v_target);
-}
-
-
-#endif
-
-/**
- * Convert the 2-part spindle position and sign to a signed double.
- */
-
-/**
- * @section tpaccess tp class-like API
- */
 
 /* space for trajectory planner queues, plus 10 more for safety */
 /*! \todo FIXME-- default is used; dynamic is not honored */
@@ -415,101 +262,40 @@ int tpInit(TP_STRUCT * const tp)
 /**
  * Set the cycle time for the trajectory planner.
  */
-int tpSetCycleTime(TP_STRUCT * const tp, double secs)
+extern int planner_limits(TP_STRUCT *, int, double, double, const PlannerControlFields *);
+extern int planner_position(TP_STRUCT *, const EmcPose *, int, const PlannerControlFields *);
+extern int planner_set_id(TP_STRUCT *, int, const PlannerControlFields *);
+extern int planner_moving(const TP_STRUCT *, const emcmot_status_t *, const PlannerControlFields *);
+
+int tpSetCycleTime(TP_STRUCT *tp, double seconds)
 {
-    if (0 == tp || secs <= 0.0) {
-        return TP_ERR_FAIL;
-    }
-
-    tp->cycleTime = secs;
-
-    return TP_ERR_OK;
+    return planner_limits(tp, 0, seconds, 0., &rust_control);
 }
 
-/**
- * Set requested velocity and absolute maximum velocity (bounded by machine).
- * This is called before adding lines or circles, specifying vMax (the velocity
- * requested by the F word) and ini_maxvel, the max velocity possible before
- * meeting a machine constraint caused by an AXIS's max velocity.  (the TP is
- * allowed to go up to this high when feed override >100% is requested)  These
- * settings apply to subsequent moves until changed.
- */
-int tpSetVmax(TP_STRUCT * const tp, double vMax, double ini_maxvel)
+int tpSetVmax(TP_STRUCT *tp, double velocity, double maximum)
 {
-    if (0 == tp || vMax <= 0.0 || ini_maxvel <= 0.0) {
-        return TP_ERR_FAIL;
-    }
-
-    tp->vMax = vMax;
-    tp->ini_maxvel = ini_maxvel;
-
-    return TP_ERR_OK;
+    return planner_limits(tp, 1, velocity, maximum, &rust_control);
 }
 
-/**
- * Set the tool tip maximum velocity.
- * This is the [TRAJ]MAX_LINEAR_VELOCITY. This should be the max velocity of
- * const the TOOL TIP, not necessarily any particular axis. This applies to
- * subsequent moves until changed.
- */
-int tpSetVlimit(TP_STRUCT * const tp, double vLimit)
+int tpSetVlimit(TP_STRUCT *tp, double limit)
 {
-    if (!tp) return TP_ERR_FAIL;
-
-    if (vLimit < 0.)
-        tp->vLimit = 0.;
-    else
-        tp->vLimit = vLimit;
-
-    return TP_ERR_OK;
+    return planner_limits(tp, 2, limit, 0., &rust_control);
 }
 
-/** Sets the max acceleration for the trajectory planner. */
-int tpSetAmax(TP_STRUCT * const tp, double aMax)
+int tpSetAmax(TP_STRUCT *tp, double acceleration)
 {
-    if (0 == tp || aMax <= 0.0) {
-        return TP_ERR_FAIL;
-    }
-
-    tp->aMax = aMax;
-
-    return TP_ERR_OK;
+    return planner_limits(tp, 3, acceleration, 0., &rust_control);
 }
 
-/**
- * Sets the id that will be used for the next appended motions.
- * nextId is incremented so that the next time a motion is appended its id will
- * be one more than the previous one, modulo a signed int. If you want your own
- * ids for each motion, call this before each motion you append and stick what
- * you want in here.
- */
-int tpSetId(TP_STRUCT * const tp, int id)
+int tpSetId(TP_STRUCT *tp, int id)
 {
-
-    if (!MOTION_ID_VALID(id)) {
+    int result = planner_set_id(tp, id, &rust_control);
+    if (result && !MOTION_ID_VALID(id))
         rtapi_print_msg(RTAPI_MSG_ERR, "tpSetId: invalid motion id %d\n", id);
-        return TP_ERR_FAIL;
-    }
-
-    if (0 == tp) {
-        return TP_ERR_FAIL;
-    }
-
-    tp->nextId = id;
-
-    return TP_ERR_OK;
+    return result;
 }
 
-/** Returns the id of the last motion that is currently
-  executing.*/
-int tpGetExecId(TP_STRUCT * const tp)
-{
-    if (0 == tp) {
-        return TP_ERR_FAIL;
-    }
-
-    return tp->execId;
-}
+int tpGetExecId(TP_STRUCT *tp) { return tp ? tp->execId : TP_ERR_FAIL; }
 
 struct state_tag_t tpGetExecTag(TP_STRUCT * const tp)
 {
@@ -520,7 +306,6 @@ struct state_tag_t tpGetExecTag(TP_STRUCT * const tp)
 
     return tp->execTag;
 }
-
 
 /**
  * Sets the termination condition for all subsequent queued moves.
@@ -538,68 +323,28 @@ int tpSetTermCond(TP_STRUCT * const tp, int cond, double tolerance)
  * It sets the current position AND the goal position to be the same.  Used
  * only at TP initialization and when switching modes.
  */
-int tpSetPos(TP_STRUCT * const tp, EmcPose const * const pos)
+static int set_position(TP_STRUCT *tp, const EmcPose *pos, int mode)
 {
-    if (0 == tp) {
-        return TP_ERR_FAIL;
-    }
-
-    int res_invalid = tpSetCurrentPos(tp, pos);
-    if (res_invalid) {
-        return TP_ERR_FAIL;
-    }
-
-    tp->goalPos = *pos;
-    return TP_ERR_OK;
+    int result = planner_position(tp, pos, mode, &rust_control);
+    if (result == TP_ERR_INVALID)
+        rtapi_print_msg(RTAPI_MSG_ERR, "Invalid trajectory position on id %d\n", tp->execId);
+    return result;
 }
 
-
-/**
- * Set current position.
- * It sets the current position AND the goal position to be the same.  Used
- * only at TP initialization and when switching modes.
- */
-int tpSetCurrentPos(TP_STRUCT * const tp, EmcPose const * const pos)
+int tpSetPos(TP_STRUCT *tp, const EmcPose *pos)
 {
-    if (0 == tp) {
-        return TP_ERR_FAIL;
-    }
-
-    if (emcPoseValid(pos)) {
-        tp->currentPos = *pos;
-        return TP_ERR_OK;
-    } else {
-        rtapi_print_msg(RTAPI_MSG_ERR, "Tried to set invalid pose in tpSetCurrentPos on id %d!"
-                "pos is %.12g, %.12g, %.12g\n",
-                tp->execId,
-                pos->tran.x,
-                pos->tran.y,
-                pos->tran.z);
-        return TP_ERR_INVALID;
-    }
+    return set_position(tp, pos, 0) ? TP_ERR_FAIL : TP_ERR_OK;
 }
 
-
-int tpAddCurrentPos(TP_STRUCT * const tp, EmcPose const * const disp)
+int tpSetCurrentPos(TP_STRUCT *tp, const EmcPose *pos)
 {
-    if (!tp || !disp) {
-        return TP_ERR_MISSING_INPUT;
-    }
-
-    if (emcPoseValid(disp)) {
-        emcPoseSelfAdd(&tp->currentPos, disp);
-        return TP_ERR_OK;
-    } else {
-        rtapi_print_msg(RTAPI_MSG_ERR, "Tried to set invalid pose in tpAddCurrentPos on id %d!"
-                "disp is %.12g, %.12g, %.12g\n",
-                tp->execId,
-                disp->tran.x,
-                disp->tran.y,
-                disp->tran.z);
-        return TP_ERR_INVALID;
-    }
+    return set_position(tp, pos, 1);
 }
 
+int tpAddCurrentPos(TP_STRUCT *tp, const EmcPose *disp)
+{
+    return set_position(tp, disp, 2);
+}
 
 /**
  * Check for valid tp before queueing additional moves.
@@ -616,16 +361,6 @@ int tpErrorCheck(TP_STRUCT const * const tp) {
     }
     return TP_ERR_OK;
 }
-
-
-/**
- * Find the "peak" velocity a segment can achieve if its velocity profile is triangular.
- * This is used to estimate blend velocity, though by itself is not enough
- * (since requested velocity and max velocity could be lower).
- */
-
-
-
 
 /**
  * Adds a rigid tap cycle to the motion queue.
@@ -652,21 +387,6 @@ int tpAddRigidTap(TP_STRUCT * const tp,
     return tpEnqueueRust(tp, &tc, &request);
 }
 
-
-/**
- * Based on the nth and (n-1)th segment, find a safe final velocity for the (n-1)th segment.
- * This function also caps the target velocity if velocity ramping is enabled. If we
- * don't do this, then the linear segments (with higher tangential
- * acceleration) will speed up and slow down to reach their target velocity,
- * creating "humps" in the velocity profile.
- */
-
-
-
-
-
-//TODO final setup steps as separate functions
-//
 /**
  * Add a straight line to the tc queue.
  * end of the previous move to the new end specified here at the
@@ -688,7 +408,6 @@ int tpAddLine(TP_STRUCT * const tp, EmcPose end, int canon_motion_type,
     };
     return tpEnqueueRust(tp, &tc, &request);
 }
-
 
 /**
  * Adds a circular (circle, arc, helix) move from the end of the
@@ -726,45 +445,18 @@ int tpAddCircle(TP_STRUCT * const tp,
     return tpEnqueueRust(tp, &tc, &request);
 }
 
-
-
 #ifdef TC_DEBUG
-STATIC void tpDebugCycleInfo(TP_STRUCT const * const tp, TC_STRUCT const * const tc, TC_STRUCT const * const nexttc, double acc) {
-#ifdef TC_DEBUG
-    // Find maximum allowed velocity from feed and machine limits
-    double tc_target_vel = tpGetRealTargetVel(tp, tc);
-    // Store a copy of final velocity
-    double tc_finalvel = tpGetRealFinalVel(tp, tc, nexttc);
-
-    /* Debug Output */
-    tc_debug_print("tc state: vr = %f, vf = %f, maxvel = %f\n",
-            tc_target_vel, tc_finalvel, tc->maxvel);
-    tc_debug_print("          currentvel = %f, fs = %f, tc = %f, term = %d\n",
-            tc->currentvel, tpGetFeedScale(tp,tc), tc->cycle_time, tc->term_cond);
-    tc_debug_print("          acc = %f, T = %f, DTG = %.12g\n", acc,
-            tcGetTarget(tc,tp->reverse_run), tcGetDistanceToGo(tc,tp->reverse_run));
-    tc_debug_print("          reverse_run = %d\n", tp->reverse_run);
-    tc_debug_print("          motion type %d\n", tc->motion_type);
-
-    if (tc->on_final_decel) {
-        rtapi_print(" on final decel\n");
-    }
-#endif
+STATIC void tpDebugCycleInfo(const TP_STRUCT *tp, const TC_STRUCT *tc,
+                             const TC_STRUCT *nexttc, double acc)
+{
+    tc_debug_print("id=%d velocity=%f final=%f accel=%f progress=%f target=%f reverse=%d\n",
+                   tc->id, tc->currentvel, tc->finalvel, acc, tc->progress, tc->target, tp->reverse_run);
 }
 #endif
-
 
 void tpToggleDIOs(TC_STRUCT * const tc) {
     planner_io_emit(&tc->syncdio, emcmotConfig->numDIO, emcmotConfig->numAIO, _DioWrite, _AioWrite);
 }
-
-
-
-
-
-
-
-
 
 /** Wrapper function to unlock rotary axes */
 STATIC void tpSetRotaryUnlock(int axis, int unlock) {
@@ -776,9 +468,6 @@ STATIC int tpGetRotaryIsUnlocked(int axis) {
     return _GetRotaryIsUnlocked(axis);
 }
 
-
-
-
 STATIC int tpAllSpindlesAtSpeed(void)
 {
     for (int s = 0; s < emcmotConfig->numSpindles; ++s) {
@@ -788,19 +477,6 @@ STATIC int tpAllSpindlesAtSpeed(void)
     }
     return 1;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 // Rust receives the offsets from this build instead of duplicating TC_STRUCT.
 typedef struct {
@@ -844,7 +520,6 @@ typedef struct {
     void (*split_error)(const TC_STRUCT *, double);
     void (*debug_step)(const TP_STRUCT *, const TC_STRUCT *, const TC_STRUCT *, double);
     void (*write_io)(TC_STRUCT *);
-    int (*get_pose)(const TC_STRUCT *, int, EmcPose *);
     void (*invalid_displacement)(const TP_STRUCT *, const EmcPose *);
     void (*invalid_termination)(const TC_STRUCT *);
 } PlannerCycleOps;
@@ -981,7 +656,6 @@ static const PlannerCycleOps rust_cycle = {
     .debug_step = tpDebugCycleInfo,
 #endif
     .write_io = tpToggleDIOs,
-    .get_pose = tcGetPosReal,
     .invalid_displacement = tpReportInvalidDisplacement,
     .invalid_termination = tpReportInvalidTermination,
 };
@@ -1065,7 +739,6 @@ static int tpEnqueueRust(TP_STRUCT *tp, TC_STRUCT *tc, const PlannerMoveRequest 
     return planner_enqueue_live(tp, &tp->queue, tc, &arc, sizeof(*tc), request,
             &config, &rust_enqueue);
 }
-
 
 /**
  * Calculate an updated goal position for the next timestep.
@@ -1170,18 +843,9 @@ int tpSetRunDir(TP_STRUCT * const tp, tc_direction_t dir)
     return result;
 }
 
-int tpIsMoving(TP_STRUCT const * const tp)
+int tpIsMoving(const TP_STRUCT *tp)
 {
-
-    //TODO may be better to explicitly check velocities on the first 2 segments, but this is messy
-    if (emcmotStatus->current_vel >= TP_VEL_EPSILON ) {
-        tp_debug_print("TP moving, current_vel = %.16g\n", emcmotStatus->current_vel);
-        return true;
-    } else if (tp->spindle.waiting_for_index != MOTION_INVALID_ID || tp->spindle.waiting_for_atspeed != MOTION_INVALID_ID) {
-        tp_debug_print("TP moving, waiting for index or atspeed\n");
-        return true;
-    }
-    return false;
+    return planner_moving(tp, emcmotStatus, &rust_control);
 }
 
 // api: functions called by motion:

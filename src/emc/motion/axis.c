@@ -348,34 +348,22 @@ void axis_handle_jogwheels(bool motion_teleop_flag, bool motion_enable_flag, boo
     first_pass = 0;
 }
 
-void axis_sync_teleop_tp_to_carte_pos(int extfactor, double *pcmd_p[])
+_Static_assert(EMCMOT_MAX_AXIS == 9, "Rust axis synchronization layout");
+extern void motion_axis_sync(emcmot_axis_t *, double **, int, int);
+
+void axis_sync_teleop_tp_to_carte_pos(int factor, double *cmd[])
 {
-    int n;
-    // expect extfactor =  -1 || 0 || +1
-    for (n = 0; n < EMCMOT_MAX_AXIS; n++) {
-        axis_array[n].teleop_tp.curr_pos = *pcmd_p[n]
-                            + extfactor * axis_array[n].ext_offset_tp.curr_pos;
-    }
+    motion_axis_sync(axis_array, cmd, factor, 0);
 }
 
-void axis_sync_carte_pos_to_teleop_tp(int extfactor, double *pcmd_p[])
+void axis_sync_carte_pos_to_teleop_tp(int factor, double *cmd[])
 {
-    int n;
-    // expect extfactor =  -1 || 0 || +1
-    for (n = 0; n < EMCMOT_MAX_AXIS; n++) {
-        *pcmd_p[n] = axis_array[n].teleop_tp.curr_pos
-                            + extfactor * axis_array[n].ext_offset_tp.curr_pos;
-    }
+    motion_axis_sync(axis_array, cmd, factor, 1);
 }
 
-void axis_apply_ext_offsets_to_carte_pos(int extfactor, double *pcmd_p[])
+void axis_apply_ext_offsets_to_carte_pos(int factor, double *cmd[])
 {
-    int n;
-    // expect extfactor =  -1 || 0 || +1
-    for (n = 0; n < EMCMOT_MAX_AXIS; n++) {
-        *pcmd_p[n] = *pcmd_p[n]
-                            + extfactor * axis_array[n].ext_offset_tp.curr_pos;
-    }
+    motion_axis_sync(axis_array, cmd, factor, 2);
 }
 
 hal_bit_t axis_plan_external_offsets(double servo_period, bool motion_enable_flag, bool all_homed)

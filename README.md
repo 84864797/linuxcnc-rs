@@ -1,6 +1,6 @@
 # LinuxCNC-RS
 
-LinuxCNC-RS 基于 [LinuxCNC 2.9.10](https://github.com/LinuxCNC/linuxcnc/tree/v2.9.10)，使用 Rust 实现轨迹规划、部分运动控制和刀路预览。仓库包含完整源码，可在 Debian 12 上直接编译并安装为独立的 USPACE 应用。
+LinuxCNC-RS 基于 [LinuxCNC 2.9.10](https://github.com/LinuxCNC/linuxcnc/tree/v2.9.10)，使用 Rust 实现轨迹规划、运动控制核心、回零状态机和刀路预览。仓库包含完整源码，可在 Debian 12 上直接编译并安装为独立的 USPACE 应用。
 
 ## 下载、编译和安装
 
@@ -11,7 +11,7 @@ git clone https://github.com/84864797/linuxcnc-rs.git
 cd linuxcnc-rs
 bash build.sh deps
 bash build.sh
-sudo apt install ./dist/linuxcnc-rs_2.9.10+rs2_$(dpkg --print-architecture).deb
+sudo apt install ./dist/linuxcnc-rs_2.9.10+rs3_$(dpkg --print-architecture).deb
 ```
 
 首次执行 `deps` 会通过 sudo 安装 Debian 构建依赖，并为当前用户准备 [rust-toolchain](rust-toolchain) 指定的 Rust 工具链。如果没有 rustup，脚本会从 rustup.rs 下载安装器。编译阶段使用普通用户权限，默认并行两个任务，可用 `JOBS=4 bash build.sh` 调整。生成的 deb 位于 `dist/`。
@@ -26,7 +26,7 @@ sudo apt install ./dist/linuxcnc-rs_2.9.10+rs2_$(dpkg --print-architecture).deb
 linuxcnc-rs /path/to/machine.ini
 ```
 
-默认运动模块为 `motmod.so` 和 `tpmod_rust.so`。启动器兼容原有的 `[TRAJ] TPMOD = tpmod`。手动在 HAL 中加载规划器时使用 `loadrt tpmod_rust`。可选命令 `linuxcnc-rs --pathview-check` 用于检查 Python 模块和 Rust 预览库的加载路径。
+默认运动模块为 `motmod.so`、`tpmod_rust.so` 和 `homemod.so`。启动器兼容原有的 `[TRAJ] TPMOD = tpmod`。手动在 HAL 中加载规划器时使用 `loadrt tpmod_rust`。可选命令 `linuxcnc-rs --pathview-check` 用于检查 Python 模块和 Rust 预览库的加载路径。
 
 编译和安装不会自动启动控制器或运行仿真。请勿同时启动两套控制器。本项目尚未完成实机实时性和硬件验证。独立包不设置 setuid，硬件访问权限和实时调度需要按目标系统单独配置。
 

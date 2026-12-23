@@ -126,7 +126,6 @@ pub struct CycleOps {
     split_error: unsafe extern "C" fn(Record, f64),
     debug_step: Option<unsafe extern "C" fn(Planner, Record, Record, f64)>,
     write_io: unsafe extern "C" fn(Record),
-    get_pose: unsafe extern "C" fn(Record, i32, *mut Pose) -> i32,
     invalid_displacement: unsafe extern "C" fn(Planner, *const Pose),
     invalid_termination: unsafe extern "C" fn(Record),
 }

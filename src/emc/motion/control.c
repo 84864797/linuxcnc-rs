@@ -37,36 +37,7 @@
 #include "spindle_rust.h"
 
 #include "joint_io.h"
-typedef struct {
-    size_t width, acceleration_limit, free_planner, cubic, position, coarse_position;
-    size_t velocity, acceleration, feedback, flags, keyboard_jog, wheel_jog, minimum, maximum;
-    size_t wheel_count, velocity_limit, minimum_jog, maximum_jog;
-} RustJointFields;
-
-_Static_assert(sizeof(EMCMOT_JOINT_FLAG) == 2 && EMCMOT_JOINT_INPOS_BIT == 0x0004,
-        "Rust joint status flag layout");
-
-static const RustJointFields rust_joint = {
-    .width = sizeof(emcmot_joint_t),
-    .acceleration_limit = offsetof(emcmot_joint_t, acc_limit),
-    .free_planner = offsetof(emcmot_joint_t, free_tp),
-    .cubic = offsetof(emcmot_joint_t, cubic),
-    .position = offsetof(emcmot_joint_t, pos_cmd),
-    .coarse_position = offsetof(emcmot_joint_t, coarse_pos),
-    .velocity = offsetof(emcmot_joint_t, vel_cmd),
-    .acceleration = offsetof(emcmot_joint_t, acc_cmd),
-    .feedback = offsetof(emcmot_joint_t, pos_fb),
-    .flags = offsetof(emcmot_joint_t, flag),
-    .keyboard_jog = offsetof(emcmot_joint_t, kb_jjog_active),
-    .wheel_jog = offsetof(emcmot_joint_t, wheel_jjog_active),
-    .minimum = offsetof(emcmot_joint_t, min_pos_limit),
-    .maximum = offsetof(emcmot_joint_t, max_pos_limit),
-    .wheel_count = offsetof(emcmot_joint_t, old_jjog_counts),
-    .velocity_limit = offsetof(emcmot_joint_t, vel_limit),
-    .minimum_jog = offsetof(emcmot_joint_t, min_jog_limit),
-    .maximum_jog = offsetof(emcmot_joint_t, max_jog_limit),
-};
-
+#include "joint_layout.h"
 extern int motion_joint_free(emcmot_joint_t *, double, double, double, const RustJointFields *);
 extern int motion_joint_queue_point(emcmot_joint_t *, const double *, size_t, int, const RustJointFields *);
 extern void motion_joint_interpolate(emcmot_joint_t *, size_t, const RustJointFields *);
@@ -156,6 +127,7 @@ static double *pcmd_p[EMCMOT_MAX_AXIS];
    switches, it means debouncing them and setting flags in the
    emcmotStatus structure.
 */
+extern void motion_input_flags(EMCMOT_JOINT_FLAG *, bool, bool, bool);
 static void process_inputs(void);
 
 /* 'joint_jog_abort_all()' if either jog-stop or jog-stop-immediate
@@ -401,13 +373,7 @@ void emcmotController(void *arg, long period)
 */
 
 static bool joint_jog_is_active(void) {
-    int jno;
-    for (jno = 0; jno < EMCMOT_MAX_JOINTS; jno++) {
-        if ( (&joints[jno])->kb_jjog_active || (&joints[jno])->wheel_jjog_active) {
-            return 1;
-        }
-    }
-    return 0;
+    return motion_jog_active(joints, EMCMOT_MAX_JOINTS, &rust_joint);
 }
 
 static void handle_kinematicsSwitch(void) {
@@ -536,25 +502,10 @@ static void process_inputs(void)
         motion_joint_feedback(joint, motor_feedback, index_seen,
                 homed_extra_joint, &rust_joint_io);
 
-	/* read limit switches */
-	if (*(joint_data->pos_lim_sw)) {
-	    SET_JOINT_PHL_FLAG(joint, 1);
-	} else {
-	    SET_JOINT_PHL_FLAG(joint, 0);
-	}
-	if (*(joint_data->neg_lim_sw)) {
-	    SET_JOINT_NHL_FLAG(joint, 1);
-	} else {
-	    SET_JOINT_NHL_FLAG(joint, 0);
-	}
-	joint->on_pos_limit = GET_JOINT_PHL_FLAG(joint);
-	joint->on_neg_limit = GET_JOINT_NHL_FLAG(joint);
-	/* read amp fault input */
-	if (*(joint_data->amp_fault)) {
-	    SET_JOINT_FAULT_FLAG(joint, 1);
-	} else {
-	    SET_JOINT_FAULT_FLAG(joint, 0);
-	}
+        motion_input_flags(&joint->flag, *joint_data->pos_lim_sw,
+                *joint_data->neg_lim_sw, *joint_data->amp_fault);
+        joint->on_pos_limit = GET_JOINT_PHL_FLAG(joint);
+        joint->on_neg_limit = GET_JOINT_NHL_FLAG(joint);
     }
 
     // a fault was signalled during a spindle-orient in progress
@@ -592,17 +543,7 @@ static void process_inputs(void)
 
 static void joint_jog_abort_all(bool immediate)
 {
-    int jNum;
-    emcmot_joint_t *joint;
-    for (jNum = 0; jNum < NO_OF_KINS_JOINTS; jNum++) {
-        joint = &joints[jNum];
-        joint->free_tp.enable = 0;
-        joint->kb_jjog_active = 0;
-        joint->wheel_jjog_active = 0;
-        if (immediate) {
-          joint->free_tp.curr_vel = 0.0;
-        }
-    }
+    motion_stop_joints(joints, NO_OF_KINS_JOINTS, &rust_joint, true, immediate);
 }
 
 typedef struct {

@@ -5,7 +5,9 @@
 #![allow(non_snake_case)]
 mod admission;
 mod axis;
+mod bounds;
 mod cubic;
+mod dispatch;
 mod command;
 mod config;
 mod feed;
@@ -17,6 +19,7 @@ mod output;
 mod position;
 mod probe;
 mod servo;
+mod setup;
 mod spindle;
 mod wheel;
 pub use cubic::*;

@@ -21,6 +21,7 @@
 #include "rtapi_math.h"
 #include "homing.h"
 #include "axis.h"
+#include "joint_layout.h"
 
 // Mark strings for translation, but defer translation to userspace
 #define _(s) (s)
@@ -115,7 +116,7 @@ struct emcmot_error_t *emcmotError = 0;	/* unused for RT_FIFO */
 ************************************************************************/
 
 /* RTAPI shmem ID - for comms with higher level user space stuff */
-static int emc_shmem_id;	/* the shared memory ID */
+static int emc_shmem_id = -1;	/* the shared memory ID */
 
 static int mot_comp_id;	/* component ID for motion module */
 
@@ -160,34 +161,24 @@ int joint_is_lockable(int joint_num) {
     return (unlock_joints_mask & (1 << joint_num) );
 }
 
-void switch_to_teleop_mode(void) {
-    int joint_num;
-    emcmot_joint_t *joint;
+typedef struct { long base, servo, trajectory; } RustPeriods;
+extern int motion_periods(RustPeriods *);
+extern int motion_io_count(int, bool, int, int, int, int, bool);
+extern void motion_config_changed(unsigned char *, unsigned char, int *, int *);
 
-    if (emcmotConfig->kinType != KINEMATICS_IDENTITY) {
-        if (!get_allhomed()) {
-            reportError(_("all joints must be homed before going into teleop mode"));
-            return;
-        }
+void switch_to_teleop_mode(void)
+{
+    if (!motion_start_teleop(joints, ALL_JOINTS, &rust_joint,
+            emcmotConfig->kinType == KINEMATICS_IDENTITY, get_allhomed(),
+            &emcmotInternal->teleoperating, &emcmotInternal->coordinating)) {
+        reportError(_("all joints must be homed before going into teleop mode"));
     }
-
-    for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-        joint = &joints[joint_num];
-        if (joint != 0) { joint->free_tp.enable = 0; }
-    }
-
-    emcmotInternal->teleoperating = 1;
-    emcmotInternal->coordinating  = 0;
 }
-
 
 void emcmot_config_change(void)
 {
-    if (emcmotConfig->head == emcmotConfig->tail) {
-	emcmotConfig->config_num++;
-	emcmotStatus->config_num = emcmotConfig->config_num;
-	emcmotConfig->head++;
-    }
+    motion_config_changed(&emcmotConfig->head, emcmotConfig->tail,
+            &emcmotConfig->config_num, &emcmotStatus->config_num);
 }
 
 void reportError(const char *fmt, ...)
@@ -258,154 +249,65 @@ static int tp_init() {
     return 0;
 }
 
+typedef struct {
+    int (*pins)(void), (*buffers)(void), (*interfaces)(void), (*planner)(void);
+    int (*threads)(void), (*homing)(void), (*ready)(void);
+} RustStartup;
+_Static_assert(EMCMOT_MAX_JOINTS == 16 && EMCMOT_MAX_SPINDLES == 8, "Rust startup bounds");
+extern int motion_startup(int, int, bool, int, const RustStartup *);
+
+static int init_home_module(void)
+{
+    return homing_init(mot_comp_id, emcmotConfig->servoCycleTime,
+                       num_joints, num_extrajoints, joints);
+}
+
+static int publish_module(void) { return hal_ready(mot_comp_id); }
+
 int rtapi_app_main(void)
 {
-    int retval;
-
-    rtapi_print_msg(RTAPI_MSG_INFO, "MOTION: rtapi_app_main() starting...\n");
-
-    /* connect to the HAL and RTAPI */
+    static const RustStartup startup = {
+        init_hal_io, init_comm_buffers, module_intfc, tp_init,
+        init_threads, init_home_module, publish_module,
+    };
+    static const char *const errors[] = {
+        "", "invalid num_joints", "invalid num_extrajoints",
+        "nonzero num_extrajoints requires KINEMATICS_BOTH", "invalid num_spindles",
+        "HAL pin initialization", "shared memory initialization", "module interfaces",
+        "trajectory planner", "real-time threads", "homing initialization", "hal_ready",
+    };
     mot_comp_id = hal_init("motmod");
     if (mot_comp_id < 0) {
-	rtapi_print_msg(RTAPI_MSG_ERR, _("MOTION: hal_init() failed\n"));
-	return -1;
-    }
-    if (( num_joints < 1 ) || ( num_joints > EMCMOT_MAX_JOINTS )) {
-	rtapi_print_msg(RTAPI_MSG_ERR,
-	    _("MOTION: num_joints is %d, must be between 1 and %d\n"), num_joints, EMCMOT_MAX_JOINTS);
-	hal_exit(mot_comp_id);
-	return -1;
-    }
-
-    if (( num_extrajoints < 0 ) || ( num_extrajoints > num_joints )) {
-	rtapi_print_msg(RTAPI_MSG_ERR,
-	    _("\nMOTION: num_extrajoints is %d, must be between 0 and %d\n\n"), num_extrajoints, num_joints);
-	hal_exit(mot_comp_id);
-	return -1;
-    }
-    if ( (num_extrajoints > 0) && (kinematicsType() != KINEMATICS_BOTH) ) {
-	rtapi_print_msg(RTAPI_MSG_ERR, _("\nMOTION: nonzero num_extrajoints requires KINEMATICS_BOTH\n\n"));
+        rtapi_print_msg(RTAPI_MSG_ERR, _("MOTION: hal_init() failed\n"));
         return -1;
-    }
-    if (num_extrajoints > 0) {
-	rtapi_print_msg(RTAPI_MSG_ERR,
-            _("\nMOTION: kinematicjoints=%2d\n            extrajoints=%2d\n           Total joints=%2d\n\n"),
-            num_joints-num_extrajoints, num_extrajoints, num_joints
-            );
-    }
-
-    if (( num_spindles < 0 ) || ( num_spindles > EMCMOT_MAX_SPINDLES )) {
-	rtapi_print_msg(RTAPI_MSG_ERR,
-	    _("MOTION: num_spindles is %d, must be between 0 and %d\n"), num_spindles, EMCMOT_MAX_SPINDLES);
-	hal_exit(mot_comp_id);
-	return -1;
     }
     motion_num_spindles = num_spindles;
 
-    if(num_dio && (names_dout[0] || names_din[0])){
-      rtapi_print_msg(RTAPI_MSG_ERR, _("MOTION: Can't specify both names and number for digital pins\n"));
-      return -1;
-    }
-    else if(names_dout[0] || names_din[0]){
-      num_dio = count_names(names_dout);
-      num_dio = (num_dio > count_names(names_din)) ? num_dio : count_names(names_din);
-    }
-    else if(!num_dio){
-      num_dio = DEFAULT_DIO;
-    }
-
-
-    if (( num_dio < 1 ) || ( num_dio > EMCMOT_MAX_DIO )) {
-	rtapi_print_msg(RTAPI_MSG_ERR,
-	    _("MOTION: num_dio is %d, must be between 1 and %d\n"), num_dio, EMCMOT_MAX_DIO);
-	hal_exit(mot_comp_id);
-	return -1;
+    num_dio = motion_io_count(num_dio, names_dout[0] || names_din[0],
+            count_names(names_din), count_names(names_dout), DEFAULT_DIO, EMCMOT_MAX_DIO, false);
+    num_aio = motion_io_count(num_aio, names_aout[0] || names_ain[0],
+            count_names(names_ain), count_names(names_aout), DEFAULT_AIO, EMCMOT_MAX_AIO, false);
+    num_misc_error = motion_io_count(num_misc_error, names_misc_errors[0] != NULL,
+            count_names(names_misc_errors), 0, DEFAULT_MISC_ERROR, EMCMOT_MAX_MISC_ERROR, true);
+    if (num_dio < 0 || num_aio < 0 || num_misc_error < 0) {
+        const char *group = num_dio < 0 ? "digital" : num_aio < 0 ? "analog" : "misc error";
+        int error = num_dio < 0 ? num_dio : num_aio < 0 ? num_aio : num_misc_error;
+        rtapi_print_msg(RTAPI_MSG_ERR, "MOTION: %s pins: %s\n", group,
+                error == -2 ? "cannot specify both names and count" : "invalid count");
+        hal_exit(mot_comp_id);
+        return -1;
     }
 
-  if(num_aio && (names_aout[0] || names_ain[0])){
-    rtapi_print_msg(RTAPI_MSG_ERR, _("MOTION: Can't specify both names and number for analog pins\n"));
-    return -1;
-  }
-  else if(names_aout[0] || names_ain[0]){
-    num_aio = count_names(names_aout);
-    num_aio = (num_aio > count_names(names_ain)) ? num_aio : count_names(names_ain);
-  }
-  else if(!num_aio){
-    num_aio = DEFAULT_AIO;
-  }
-
-    if (( num_aio < 1 ) || ( num_aio > EMCMOT_MAX_AIO )) {
-	rtapi_print_msg(RTAPI_MSG_ERR,
-	    _("MOTION: num_aio is %d, must be between 1 and %d\n"), num_aio, EMCMOT_MAX_AIO);
-	hal_exit(mot_comp_id);
-	return -1;
+    int failure = motion_startup(num_joints, num_extrajoints,
+            num_extrajoints > 0 && kinematicsType() == KINEMATICS_BOTH,
+            num_spindles, &startup);
+    if (failure) {
+        rtapi_print_msg(RTAPI_MSG_ERR, "MOTION: startup failed: %s (joints=%d extra=%d spindles=%d)\n",
+                errors[failure], num_joints, num_extrajoints, num_spindles);
+        if (emc_shmem_id >= 0) rtapi_shmem_delete(emc_shmem_id, mot_comp_id);
+        hal_exit(mot_comp_id);
+        return -1;
     }
-
-  if(num_misc_error != -1 && (names_misc_errors[0])){
-    rtapi_print_msg(RTAPI_MSG_ERR, _("MOTION: Can't specify both names and number for misc error\n"));
-    return -1;
-  }
-  else if(names_misc_errors[0]){
-    num_misc_error = count_names(names_misc_errors);
-  }
-  else if (num_misc_error < 0) {
-    num_misc_error = DEFAULT_MISC_ERROR;
-  }
-
-  if (( num_misc_error < 0 ) || ( num_misc_error > EMCMOT_MAX_MISC_ERROR )) {
-    rtapi_print_msg(RTAPI_MSG_ERR,
-                    _("MOTION: num_misc_error is %d, must be between 0 and %d\n"), num_misc_error, EMCMOT_MAX_MISC_ERROR);
-    hal_exit(mot_comp_id);
-    return -1;
-  }
-
-    /* initialize/export HAL pins and parameters */
-    retval = init_hal_io();
-    if (retval != 0) {
-	rtapi_print_msg(RTAPI_MSG_ERR, _("MOTION: init_hal_io() failed\n"));
-	hal_exit(mot_comp_id);
-	return -1;
-    }
-
-    /* allocate/initialize user space comm buffers (cmd/status/err) */
-    retval = init_comm_buffers();
-    if (retval != 0) {
-	rtapi_print_msg(RTAPI_MSG_ERR, _("MOTION: init_comm_buffers() failed\n"));
-	hal_exit(mot_comp_id);
-	return -1;
-    }
-
-    if (module_intfc()) {
-	rtapi_print_msg(RTAPI_MSG_ERR, _("MOTION: module_intfc() failed\n"));
-	return -1;
-    }
-    if (tp_init()) {
-	rtapi_print_msg(RTAPI_MSG_ERR, _("MOTION: tp_init() failed\n"));
-	return -1;
-    }
-
-    /* set up for realtime execution of code */
-    retval = init_threads();
-    if (retval != 0) {
-	rtapi_print_msg(RTAPI_MSG_ERR, _("MOTION: init_threads() failed\n"));
-	hal_exit(mot_comp_id);
-	return -1;
-    }
-
-    if (homing_init(mot_comp_id,
-                    emcmotConfig->servoCycleTime,
-                    num_joints,
-                    num_extrajoints,
-                    joints)) {
-	rtapi_print_msg(RTAPI_MSG_ERR, _("MOTION: homing_init() failed\n"));
-	hal_exit(mot_comp_id);
-	return -1;
-    }
-
-    rtapi_print_msg(RTAPI_MSG_INFO, "MOTION: rtapi_app_main() complete\n");
-
-    hal_ready(mot_comp_id);
-
     old_handler = rtapi_get_msg_handler();
     rtapi_set_msg_handler(emc_message_handler);
     return 0;
@@ -980,32 +882,17 @@ static int init_comm_buffers(void)
 */
 static int init_threads(void)
 {
-    double base_period_sec, servo_period_sec;
-    int servo_base_ratio;
     int retval;
-
-    rtapi_print_msg(RTAPI_MSG_INFO, "MOTION: init_threads() starting...\n");
-
-    /* if base_period not specified, assume same as servo_period */
-    if (base_period_nsec == 0) {
-	base_period_nsec = servo_period_nsec;
+    RustPeriods periods = {base_period_nsec, servo_period_nsec, traj_period_nsec};
+    int servo_base_ratio = motion_periods(&periods);
+    if (servo_base_ratio < 1) {
+        rtapi_print_msg(RTAPI_MSG_ERR, "MOTION: invalid base/servo/trajectory periods %ld/%ld/%ld ns\n",
+                        base_period_nsec, servo_period_nsec, traj_period_nsec);
+        return -1;
     }
-    if (traj_period_nsec == 0) {
-	traj_period_nsec = servo_period_nsec;
-    }
-    /* servo period must be greater or equal to base period */
-    if (servo_period_nsec < base_period_nsec) {
-	rtapi_print_msg(RTAPI_MSG_ERR,
-	    "MOTION: bad servo period %ld nsec\n", servo_period_nsec);
-	return -1;
-    }
-    /* convert desired periods to floating point */
-    base_period_sec = base_period_nsec * 0.000000001;
-    servo_period_sec = servo_period_nsec * 0.000000001;
-    /* calculate period ratios, round to nearest integer */
-    servo_base_ratio = (servo_period_sec / base_period_sec) + 0.5;
-    /* revise desired periods to be integer multiples of each other */
-    servo_period_nsec = base_period_nsec * servo_base_ratio;
+    base_period_nsec = periods.base;
+    servo_period_nsec = periods.servo;
+    traj_period_nsec = periods.trajectory;
     /* create HAL threads for each period */
     /* only create base thread if it is faster than servo thread */
     if (servo_base_ratio > 1) {
@@ -1039,20 +926,6 @@ static int init_threads(void)
 	    "MOTION: failed to export command handler function\n");
 	return -1;
     }
-/*! \todo Another #if 0 */
-#if 0
-    /*! \todo FIXME - currently the traj planner is called from the controller */
-    /* eventually it will be a separate function */
-    retval = hal_export_funct("motion-traj-planner", emcmotTrajPlanner, 0	/* arg
-	 */ , 1 /* uses_fp */ ,
-	0 /* reentrant */ , mot_comp_id);
-    if (retval < 0) {
-	rtapi_print_msg(RTAPI_MSG_ERR,
-	    "MOTION: failed to export traj planner function\n");
-	return -1;
-    }
-#endif
-
     // if we don't set cycle times based on these guesses, emc doesn't
     // start up right
     setServoCycleTime(servo_period_nsec * 1e-9);
@@ -1071,71 +944,23 @@ void emcmotSetCycleTime(unsigned long nsec )
     setServoCycleTime(nsec * servo_mult * 1e-9);
 }
 
-/* call this when setting the trajectory cycle time */
 static int setTrajCycleTime(double secs)
 {
-    static int t;
-
-    rtapi_print_msg(RTAPI_MSG_INFO,
-	"MOTION: setting Traj cycle time to %ld nsecs\n", (long) (secs * 1e9));
-
-    /* make sure it's not zero */
-    if (secs <= 0.0) {
-	return -1;
-    }
-
+    if (secs <= 0.) return -1;
     emcmot_config_change();
-
-    /* compute the interpolation rate as nearest integer to traj/servo */
-    if(emcmotConfig->servoCycleTime)
-        emcmotConfig->interpolationRate =
-            (int) (secs / emcmotConfig->servoCycleTime + 0.5);
-    else
-        emcmotConfig->interpolationRate = 1;
-
-    /* set traj planner */
     tpSetCycleTime(&emcmotInternal->coord_tp, secs);
-
-    /* set the free planners, cubic interpolation rate and segment time */
-    for (t = 0; t < ALL_JOINTS; t++) {
-	cubicSetInterpolationRate(&(joints[t].cubic),
-	    emcmotConfig->interpolationRate);
-    }
-
-    /* copy into status out */
+    emcmotConfig->interpolationRate = motion_interpolation(joints, ALL_JOINTS,
+            &rust_joint, secs, emcmotConfig->servoCycleTime, false);
     emcmotConfig->trajCycleTime = secs;
-
     return 0;
 }
 
-/* call this when setting the servo cycle time */
 static int setServoCycleTime(double secs)
 {
-    static int t;
-
-    rtapi_print_msg(RTAPI_MSG_INFO,
-	"MOTION: setting Servo cycle time to %ld nsecs\n", (long) (secs * 1e9));
-
-    /* make sure it's not zero */
-    if (secs <= 0.0) {
-	return -1;
-    }
-
+    if (secs <= 0.) return -1;
     emcmot_config_change();
-
-    /* compute the interpolation rate as nearest integer to traj/servo */
-    emcmotConfig->interpolationRate =
-	(int) (emcmotConfig->trajCycleTime / secs + 0.5);
-
-    /* set the cubic interpolation rate and PID cycle time */
-    for (t = 0; t < ALL_JOINTS; t++) {
-	cubicSetInterpolationRate(&(joints[t].cubic),
-	    emcmotConfig->interpolationRate);
-	cubicSetSegmentTime(&(joints[t].cubic), secs);
-    }
-
-    /* copy into status out */
+    emcmotConfig->interpolationRate = motion_interpolation(joints, ALL_JOINTS,
+            &rust_joint, emcmotConfig->trajCycleTime, secs, true);
     emcmotConfig->servoCycleTime = secs;
-
     return 0;
 }

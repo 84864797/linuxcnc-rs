@@ -52,8 +52,7 @@ impl Cycle<'_> {
         write(self.status, s.requested_velocity, read::<f64>(record, f.requested_velocity));
         write(self.status, s.velocity, read::<f64>(record, f.velocity));
 
-        let mut distance = [0.; 9];
-        if (self.ops.get_pose)(record, 2, &mut distance) == 0 {
+        if let Ok(mut distance) = self.pose_at(record, 2) {
             for (remaining, current) in distance.iter_mut().zip(read::<Pose>(planner, p.position)) {
                 *remaining -= current;
             }

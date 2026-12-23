@@ -8,7 +8,7 @@ halcompile.
 The tpcomp.comp file (src/hal/components/tpcomp.comp)
 illustrates a method to use halcompile to build a
 trajectory planning module based on the files used for the
-default trajectory planner (\\fBtpmod\\fR).
+upstream LinuxCNC 2.9.10 C trajectory planner (\\fBtpmod\\fR).
 
 The example tpcomp.comp is not usable until modified
 for the user environment.  To create a runnable tpcomp
@@ -42,7 +42,8 @@ option  extra_setup;
 
 //=====================================================================
 /* To use trajectory planner (tp) files from a local git src tree:
-** set TOPDIR to the git src tree top directory
+** set TOPDIR to an upstream LinuxCNC 2.9.10 source tree.
+** The Rust planner in this repository is built with make -C src rust-planner.
 ** (Edit 'myname' as required)
 */
 

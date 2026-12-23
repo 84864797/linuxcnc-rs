@@ -102,17 +102,13 @@ pub unsafe extern "C" fn planner_abort_live(planner: Record, fields: &ControlFie
 pub unsafe extern "C" fn planner_set_direction_live(
     planner: Record, status: Record, direction: i32, fields: &ControlFields,
 ) -> i32 {
-    let p = fields.planner;
-    if read::<f64>(status, fields.status.velocity) >= 1e-8
-        || read::<i32>(planner, p.waiting_index) != INVALID_ID
-        || read::<i32>(planner, p.waiting_speed) != INVALID_ID
-    {
+    if planner_moving(planner, status, fields) != 0 {
         return -1;
     }
     if !matches!(direction, 0 | 1) {
         return -9;
     }
-    write(planner, p.reverse, direction);
+    write(planner, fields.planner.reverse, direction);
     0
 }
 
@@ -140,5 +136,66 @@ pub unsafe extern "C" fn planner_set_spindle_sync_live(
         if mode != 0 { VELOCITY_SYNC } else { POSITION_SYNC }
     };
     write(planner, fields.planner.sync, sync);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn planner_moving(planner: Record, status: Record, fields: &ControlFields) -> i32 {
+    let p = fields.planner;
+    (read::<f64>(status, fields.status.velocity) >= 1e-8
+        || read::<i32>(planner, p.waiting_index) != INVALID_ID
+        || read::<i32>(planner, p.waiting_speed) != INVALID_ID) as i32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn planner_limits(
+    planner: Record, kind: i32, value: f64, maximum: f64, fields: &ControlFields,
+) -> i32 {
+    if planner.is_null() || !value.is_finite() {
+        return -1;
+    }
+    match kind {
+        0 if value > 0. => write(planner, fields.cycle_time, value),
+        1 if value > 0. && maximum.is_finite() && maximum > 0. => {
+            write(planner, fields.maximum_velocity, value);
+            write(planner, fields.initial_velocity, maximum);
+        }
+        2 => write(planner, fields.planner.velocity_limit, value.max(0.)),
+        3 if value > 0. => write(planner, fields.maximum_acceleration, value),
+        _ => return -1,
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn planner_set_id(planner: Record, id: i32, fields: &ControlFields) -> i32 {
+    if planner.is_null() || id == INVALID_ID {
+        return -1;
+    }
+    write(planner, fields.next_id, id);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn planner_position(
+    planner: Record, pose: *const Pose, mode: i32, fields: &ControlFields,
+) -> i32 {
+    if planner.is_null() || pose.is_null() {
+        return if mode == 2 { -2 } else { -1 };
+    }
+    let p = fields.planner;
+    let mut next = pose.read();
+    if mode == 2 {
+        for (axis, current) in next.iter_mut().zip(read::<Pose>(planner, p.position)) {
+            *axis += current;
+        }
+    }
+    if !next.iter().all(|v| v.is_finite()) {
+        return -9;
+    }
+    write(planner, p.position, next);
+    if mode == 0 {
+        write(planner, p.goal, next);
+    }
     0
 }

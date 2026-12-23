@@ -39,7 +39,7 @@ if ps -e -o comm= | grep -Exq 'rtapi_app|linuxcnc|milltask|linuxcncsvr' ||
 fi
 make -s -C "$rip/src" \
     RUST_PLANNER_DIR="$PWD/rust/planner" RUST_MOTION_DIR="$PWD/rust/motion" \
-    rust-planner ../rtlib/motmod.so
+    rust-planner ../rtlib/motmod.so ../rtlib/homemod.so
 cd "$rip/src"
 if [ "$mode" = gcode ]; then
     make -s ../rtlib/sim_encoder.so ../rtlib/encoder.so ../rtlib/limit2.so

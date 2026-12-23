@@ -237,3 +237,19 @@ pub extern "C" fn motion_axis_constraint(axis: &Axis, position: f64) -> i32 {
         0
     }
 }
+
+/// Synchronize teleop and Cartesian positions with signed external offsets.
+/// The controller supplies the nine writable XYZABCUVW component pointers.
+#[no_mangle]
+pub unsafe extern "C" fn motion_axis_sync(
+    axes: &mut [Axis; 9], commands: &[*mut f64; 9], factor: i32, operation: i32,
+) {
+    for (axis, &position) in axes.iter_mut().zip(commands) {
+        let offset = factor as f64 * axis.offset.curr_pos;
+        match operation {
+            0 => axis.teleop.curr_pos = *position + offset,
+            1 => *position = axis.teleop.curr_pos + offset,
+            _ => *position += offset,
+        }
+    }
+}

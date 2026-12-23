@@ -3,6 +3,10 @@
 version = 3
 
 [[package]]
+name = "linuxcnc-homing"
+version = "0.1.0"
+
+[[package]]
 name = "linuxcnc-motion"
 version = "0.1.0"
 

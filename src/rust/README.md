@@ -7,15 +7,28 @@
 | 刀路预览 | Rust 存储、坐标变换、圆弧离散、范围、路程、九轴绘制、停顿与选取高亮已接入 | 真实解释器、Mesa 离屏对照及 Xvfb 中的 AXIS 文件切换和点击选取通过 |
 | 运动控制 | 默认 USPACE motmod 的命令处理、关节指令、主轴控制和伺服输出计算由 Rust 执行，C 对接模块和 HAL 接口 | 离线对照、三轴回环和 AUTO 仿真已通过，实时最坏执行时间待测 |
 | 轨迹规划 | 已离线验证队列、插补、换段、抛物线混合、XYZ 过渡段自动入队、可选逐轴约束、短直线合并、有界前瞻、反向历史回退、主轴等待与同步、攻丝、同步 IO 和主循环 | Rust 队列、过渡参数、裁剪、插补、非同步段的单周期速度及抛物线混合速度计算已通过独立 tpmod 和无界面 G 代码仿真，待验证更多刀路及实时性 |
-| 运动学及回零 | 运动学模块和 homemod 通过 C 接口与运动控制交互 | 多轴同步、限位、回零与中断 |
+| 回零 | [Rust 回零状态机](homing/src/lib.rs) 处理单关节、分组、同步、开关和索引、旋转轴解锁、取消和解除回零 | 15 种场景逐周期对照，另有同步顺序和解除回零单元测试 |
+| 运动学 | 正逆运动学插件仍由 C 提供 | 多轴同步和运动学切换 |
 | 解释器 | 预览桥增加批量接口，RS274NGC 语义仍由 C++ 实现 | 官方解释器测试、模态状态、宏、参数文件、刀补和重映射 |
 | 任务、IO、通信 | 待移植 task、iotask、tooldata、INI、NML | 状态机、命令序号、错误传播和 ABI |
 | RTAPI、HAL 和驱动 | 待移植实时层、组件、HostMot2、hm2_eth 等 | 线程周期、共享内存、引脚与参数、看门狗、断连 |
 | 用户界面和工具 | 待迁移 AXIS、GMOCCAPY、QtVCP、配置及诊断工具 | 原配置兼容、事件循环、扩展脚本和安装升级 |
 
+## USPACE 运动模块的实现边界
+
+默认构建把三个 Rust 内核分别链接进原有的动态模块。启动、HAL 引脚和 RTAPI 注册、共享内存布局、外部运动学调用、消息输出以及部分配置和状态读写仍使用 C。打包脚本检查三个模块均已安装。
+
+- `motmod.so` 由 [setup.rs](motion/src/setup.rs) 安排启动顺序和插补周期，[dispatch.rs](motion/src/dispatch.rs) 处理命令路由、点动与回零互锁和主轴选择，[bounds.rs](motion/src/bounds.rs) 检查轴与关节终点。命令编号在 C 侧做编译期检查。
+- `tpmod_rust.so` 直接使用 Rust 的几何、速度、队列和周期计算。删除了原有 tc.c、blendmath.c、spherical_arc.c 和链接时的函数重定向。非有限的周期、速度、加速度和位置请求会被拒绝。
+- `homemod.so` 保留 0–25 的 HAL 状态编号。回零开关、索引、限位和同步组通过固定大小的关节数据交互。混合正负序号的同步组按序号绝对值匹配，避免后处理的正序号关节被错误清除同步标记。越界的关节号不会进入状态数组。
+
+开发验证使用独立软件回环，覆盖 XYZ 回零、点动、限位、故障、G64、G33、G33.1、探针和外部偏置。非实时 POSIX 环境的最终联测中，用户态任务循环有两次超过 50 ms，最长约 81.4 ms。该结果不能用于推断实时伺服周期或实机性能。
+
+自定义组件若直接包含本仓库的 homing.c，需同时链接由 [homing/module.mk](homing/module.mk) 构建的 `objects/homemod_rust.o`。历史 C 对照文件只供开发测试使用，用户安装不依赖 Git 历史。
+
 ## 运动计算的离线验证
 
-从仓库根目录运行，使用 rustup 管理的 Rust 1.100.1（Edition 2021）、Python 3 及 GCC。项目根目录的 `rust-toolchain` 固定版本，首次运行前执行 `rustup toolchain install 1.100.1 --profile minimal`。工作区默认测试 motion 和 planner，PathView 图形库依赖 Linux GL。
+从仓库根目录运行，使用 rustup 管理的 Rust 1.100.1（Edition 2021）、Python 3 及 GCC。项目根目录的 `rust-toolchain` 固定版本，首次运行前执行 `rustup toolchain install 1.100.1 --profile minimal`。工作区默认测试 homing、motion 和 planner，PathView 图形库依赖 Linux GL。
 
 ```sh
 cargo test --locked --offline --manifest-path src/Cargo.toml
@@ -25,7 +38,7 @@ cargo test --locked --offline --manifest-path src/Cargo.toml
 
 ```sh
 ref=$(mktemp -d)
-git archive 90dfb71701bf30732e52ad75d0a4df07f584f6b6 src/emc/tp src/emc/kinematics/cubic.c src/emc/motion/simple_tp.c src/emc/motion/control.c | tar -x -C "$ref"
+git archive 90dfb71701bf30732e52ad75d0a4df07f584f6b6 src/emc/tp src/emc/kinematics/cubic.c src/emc/motion/simple_tp.c src/emc/motion/control.c src/emc/motion/homing.c | tar -x -C "$ref"
 export LINUXCNC_REFERENCE_SRC="$ref/src"
 sh src/rust/test-debian12.sh
 sh src/rust/planner/tpmod/test.sh
@@ -93,10 +106,10 @@ ABI 已升至 2。请使用本次的头文件重新编译调用方。初始化�
 
 按上文设置 `LINUXCNC_REFERENCE_SRC` 后，在仓库根目录运行 `sh src/rust/planner/tpmod/test.sh`。需要 GCC、binutils、Rust 和常用 Linux 命令行工具。脚本使用仓库的 2.9.10 源码和头文件，按 USPACE 的导出记录生成符号表。通过后，两个模块位于 `src/target/tpmod-sim/{c,rust}/tpmod.so`，可用 CARGO_TARGET_DIR 更改输出根目录。
 
-- C 基线使用 tcq.c、tc.c 和 blendmath.c 的 C 路径。实验版通过 [build-core.sh](planner/tpmod/build-core.sh) 从 Rust 规划器中只保留所需入口和依赖，避免与 C 的 posemath 同名符号冲突。[wrap-blends.sh](planner/tpmod/wrap-blends.sh) 在合并目标文件时重定向过渡几何调用，并检查 Rust 入口的引用。
+- C 基线由历史源码构建。当前 `tpmod_rust.so` 仅链接模块入口、C 接口和 Rust 规划内核，直接调用 Rust 几何计算。
 - Rust 负责过渡容差、半径与速度计算、短段合并判定，以及直线接圆弧、圆弧接直线、圆弧接圆弧的过渡圆心和两侧裁剪量。直线以长度裁剪，圆弧以弧度裁剪。pmCartLineStretch 和 pmCircleStretch 也使用 Rust。适配器只读取该组合实际初始化的几何字段。
 - Rust 通过 arcPoint、arcTangent 和 arcLength 计算球面过渡弧的位置、切向与总长，pmCartLinePoint 计算直线位置。过渡弧位置计算覆盖合并后保留的前导直线。普通圆弧的初始化、弧长拟合、螺旋总长、进给距离转角度和角度转 XYZ 位置也由 Rust 计算。Rust 根据轴加速度约束完成拐角限速，选择近切向、抛物线和球面过渡弧，并处理构造失败后的回退。Rust 的统一构造流程处理四种线弧配对，负责共面检查、裁剪、圆弧重新拟合、切向校验、短前段合并和过渡弧入队。交接处的局部几何、凸凹性以及 XYZ 速度与加速度向过渡平面的投影也由 Rust 计算。C 提供各轴上限和配置值。两版均由 tpCreate 提供 TC_STRUCT 存储。当前对照检查位置、几何和返回值，不验证 posemath 的全局 pmErrno。
-- 私有实验构建用 TPMOD_RUST_PROFILE 单独编译 tp.c。Rust 计算进给倍率、目标速度、末速度和切向加速度上限，并复用离线的梯形与斜坡计算更新非同步段及 G95、G33、G33.1 同步段的段内速度、进度和末段减速标志。
+- Rust 计算进给倍率、目标速度、末速度和切向加速度上限，并复用离线的梯形与斜坡计算更新非同步段及 G95、G33、G33.1 同步段的段内速度、进度和末段减速标志。
 
 - 两个独立进程调用模块导出的 tpAddLine、tpAddCircle 和 tpRunCycle。每组连续加入 320 段交替 XY 短线及一段带额外一圈的 450° 圆弧（turn=1），检查队列环绕、暂停、恢复、每周期位移和最终位置。比较导出名称及每周期的返回值、执行 ID、深度、XY 位置、速度和数字输出次数。
 - 过渡弧开启时为 10,486 个周期，关闭时为 11,291 个周期。此用例有 8 次 tpSetDout 请求。原版在启用过渡弧时把同步输出复制到过渡弧，产生 16 次回调。当前 C 和 Rust 模块均只触发 8 次。带待执行同步 IO 的段无法被消耗。裁剪后仍由原段执行输出，插入的过渡弧没有待执行输出。
@@ -123,7 +136,7 @@ G33 主轴位置同步复用 Rust 的启动追速、相位偏移和随动误差�
 
 G33.1 刚性攻丝复用 Rust 的阶段判断、位置同步与周期计算。C 按阶段切换下达主轴反转指令、构造回退和最终定位直线、切换同步状态。反转检测的编码器历史保存在各自的攻丝段。独立模块以两个主轴方向和两种反转倍率验证攻入、等待实际反转、回退、恢复原转速和回到起点，累计 45,052 条 C/Rust 记录逐字节一致。
 
-实验模块的 tcGetPosReal 使用 Rust 的 planner_pose，根据当前进度返回直线、普通圆弧与螺旋、球面过渡弧和刚性攻丝的 XYZ、ABC、UVW 位置。取起点和终点也使用同一入口。几何计算失败时沿用 C 的诊断和返回逻辑。新增四段用例，逐周期核对联动直线、联动螺旋、纯 ABC 和纯 UVW 运动的九轴位置及各段终点。累计 46,554 条记录逐字节一致。离线回归还验证未知段类型返回错误并保留输出位置。
+规划器直接调用 Rust 的 planner_pose，根据当前进度返回直线、普通圆弧与螺旋、球面过渡弧和刚性攻丝的 XYZ、ABC、UVW 位置。取起点和终点也使用同一入口。几何计算失败时返回错误，不再进入旧 C 计算分支。新增四段用例，逐周期核对联动直线、联动螺旋、纯 ABC 和纯 UVW 运动的九轴位置及各段终点。累计 46,554 条记录逐字节一致。离线回归还验证未知段类型返回错误并保留输出位置。
 
 同步输出复用 Rust 的记录暂存、入段、清空和单次触发逻辑。C 提供配置通道数和硬件回调，并继续在换段或混合周期决定由哪段触发。修复原版用 32 位移位操作 64 位掩码的问题，越界通道返回失败。新增独立高位通道用例验证四次数字和三次模拟回调，累计 46,561 条记录逐字节一致。Rust 也负责等待主轴到速、等待索引以及中止时能否清空队列的判定。
 
@@ -160,7 +173,7 @@ sh src/rust/planner/motmod/test.sh "$rip" motion
 sh src/rust/planner/motmod/test.sh "$rip" gcode
 ```
 
-- 两个入口均使用当前构建的 `tpmod_rust.so` 和 `motmod.so`。
+- 两个入口均使用当前构建的 `tpmod_rust.so`、`homemod.so` 和 `motmod.so`。
 - 仿真使用独立的 HAL 与运动共享内存键和本地 RTAPI 套接字。loopback.hal 仅加载 trivkins、tpmod、homemod、motmod，将三个关节的 motor-pos-cmd 接回 motor-pos-fb，伺服周期为 1 ms。直连驱动和 G 代码任务层分开运行，避免同时写入运动命令。
 - motion 从运动接口验证直线、同步数字输出、暂停保持、恢复、四分之一圆、运动中止和队列清空。仿真使用 1 ms 轨迹和伺服周期。直线加速和匀速时，使用四个连续轨迹点复算插补位置、速度和加速度，并核对关节输出。规划器到位后再等待 5 个周期，检查关节指令、回环反馈和零速度、零加速度。另验证协调运动与轴点动切换、自由关节点动的反向、限速、中止保持和回零位。
 - gcode 使用本次构建的 io、milltask 和 Python linuxcnc 模块。sim.nml 仅配置本地共享内存。每次创建临时工具表和参数目录，执行虚拟回零和 [path.ngc](planner/motmod/path.ngc)，检查直线、圆弧和 Z 轴运动。两版均到达 (0.5, 0.1, 0.15) mm。继续运行 [corners.ngc](planner/motmod/corners.ngc)，在 G64 P0.002 Q0 下检查 32 段 0.02 mm 短线、DOUT0 的 0 → 1 → 0 变化和 XYZ 终点 (0.82, 0.42, 0.15) mm。接着运行 [mixed.ngc](planner/motmod/mixed.ngc)，按顺序检查 G3 正向与 G2 返回的九个位置，核对实际反馈回到起点。随后运行 [helix.ngc](planner/motmod/helix.ngc)，检查 G2 整圆和 G3 双圈螺旋的有符号扫角及反馈终点。最后执行 [abort.ngc](planner/motmod/abort.ngc)，在首段运动中中止，检查队列清空、停止位置和下一段的 M62 未使输出置位。Python 客户端先退出，随后停止 milltask 和 io，由缓冲区所有者回收本地 NML 资源。
