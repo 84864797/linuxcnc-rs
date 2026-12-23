@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Virtual quadrature encoder driven by the private servo thread.
+stop
+loadrt sim_encoder num_chan=1
+loadrt encoder num_chan=1
+setp sim-encoder.0.ppr 32
+setp encoder.0.position-scale 128
+net test-spindle-a sim-encoder.0.phase-A => encoder.0.phase-A
+net test-spindle-b sim-encoder.0.phase-B => encoder.0.phase-B
+net test-spindle-z sim-encoder.0.phase-Z => encoder.0.phase-Z
+net test-spindle-index encoder.0.index-enable <=> spindle.0.index-enable
+net test-spindle-revs encoder.0.position => spindle.0.revs
+addf sim-encoder.update-speed servo-thread 1
+addf sim-encoder.make-pulses servo-thread 2
+addf encoder.update-counters servo-thread 3
+addf encoder.capture-position servo-thread 4
+start

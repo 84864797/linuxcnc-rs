@@ -114,6 +114,7 @@ typedef struct {
     double reversal_scale;
     double spindlerevs_at_reversal;
     RIGIDTAP_STATE state;
+    double previous_spindlepos;
 } PmRigidTap;
 
 typedef struct {

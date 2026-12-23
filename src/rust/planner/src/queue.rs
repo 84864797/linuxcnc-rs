@@ -84,6 +84,14 @@ impl Queue {
     }
 }
 
+/// Writable forward slots before the same full-queue condition as tcqPut.
+pub(crate) unsafe fn available_records(queue: *const Queue) -> i32 {
+    match queue.as_ref() {
+        Some(q) if q.valid() && q.full == 0 && (0..q.size).contains(&q.len) => q.size - q.len,
+        _ => 0,
+    }
+}
+
 // FFI contract for all calls: q is null or a valid TC_QUEUE_STRUCT. Create
 // may receive uninitialized storage. Mutations require exclusive access.
 // For width-bearing calls the adapter must supply the actual TC_STRUCT size.
@@ -219,7 +227,11 @@ pub unsafe extern "C" fn planner_item(q: *const Queue, n: i32, width: usize) -> 
         return null_mut();
     }
     let q = &*q;
-    q.slot(q.advance(q.start, n % q.size), width)
+    // Keep the standalone object free of rustc 1.63's remainder panic path.
+    match n.checked_rem(q.size) {
+        Some(offset) => q.slot(q.advance(q.start, offset), width),
+        None => null_mut(),
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn planner_last(q: *const Queue, width: usize) -> *mut u8 {

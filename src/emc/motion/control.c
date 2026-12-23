@@ -34,6 +34,78 @@
 #include "axis.h"
 #include "kinematics.h"  //for kinematicsSwitchable()
 
+#ifdef MOTMOD_RUST_JOINTS
+#include "joint_io.h"
+typedef struct {
+    size_t width, acceleration_limit, free_planner, cubic, position, coarse_position;
+    size_t velocity, acceleration, feedback, flags, keyboard_jog, wheel_jog, minimum, maximum;
+    size_t wheel_count, velocity_limit, minimum_jog, maximum_jog;
+} RustJointFields;
+
+_Static_assert(sizeof(EMCMOT_JOINT_FLAG) == 2 && EMCMOT_JOINT_INPOS_BIT == 0x0004,
+        "Rust joint status flag layout");
+
+static const RustJointFields rust_joint = {
+    .width = sizeof(emcmot_joint_t),
+    .acceleration_limit = offsetof(emcmot_joint_t, acc_limit),
+    .free_planner = offsetof(emcmot_joint_t, free_tp),
+    .cubic = offsetof(emcmot_joint_t, cubic),
+    .position = offsetof(emcmot_joint_t, pos_cmd),
+    .coarse_position = offsetof(emcmot_joint_t, coarse_pos),
+    .velocity = offsetof(emcmot_joint_t, vel_cmd),
+    .acceleration = offsetof(emcmot_joint_t, acc_cmd),
+    .feedback = offsetof(emcmot_joint_t, pos_fb),
+    .flags = offsetof(emcmot_joint_t, flag),
+    .keyboard_jog = offsetof(emcmot_joint_t, kb_jjog_active),
+    .wheel_jog = offsetof(emcmot_joint_t, wheel_jjog_active),
+    .minimum = offsetof(emcmot_joint_t, min_pos_limit),
+    .maximum = offsetof(emcmot_joint_t, max_pos_limit),
+    .wheel_count = offsetof(emcmot_joint_t, old_jjog_counts),
+    .velocity_limit = offsetof(emcmot_joint_t, vel_limit),
+    .minimum_jog = offsetof(emcmot_joint_t, min_jog_limit),
+    .maximum_jog = offsetof(emcmot_joint_t, max_jog_limit),
+};
+
+extern int motion_joint_free(emcmot_joint_t *, double, double, double, const RustJointFields *);
+extern int motion_joint_queue_point(emcmot_joint_t *, const double *, size_t, int, const RustJointFields *);
+extern void motion_joint_interpolate(emcmot_joint_t *, size_t, const RustJointFields *);
+extern void motion_joint_hold_feedback(emcmot_joint_t *, size_t, const RustJointFields *);
+extern int motion_joint_soft_limit(const emcmot_joint_t *, const RustJointFields *);
+typedef struct {
+    EMCMOT_MOTION_FLAG *flags;
+    motion_state_t *mode;
+    int *enabling, *coordinating, *teleoperating, *overriding, *override_mask;
+    bool *coord_cubic_active;
+} RustModeState;
+
+typedef struct {
+    void (*clear_trajectory)(void);
+    void (*abort_axis_jogs)(void);
+    void (*cancel_homing)(int);
+    void (*prepare_enable)(void);
+    void (*set_trajectory_position)(void);
+    void (*sync_teleop_position)(int);
+    void (*remove_external_offsets)(void);
+    int (*external_offsets_active)(void);
+    void (*finish_entering_teleop)(const double *);
+} RustModeOps;
+
+_Static_assert(sizeof(motion_state_t) == sizeof(int) && EMCMOT_MOTION_DISABLED == 0
+        && EMCMOT_MOTION_FREE == 1 && EMCMOT_MOTION_TELEOP == 2 && EMCMOT_MOTION_COORD == 3,
+        "Rust servo mode layout");
+_Static_assert(sizeof(EMCMOT_MOTION_FLAG) == 2
+        && EMCMOT_MOTION_ENABLE_BIT == 1 && EMCMOT_MOTION_INPOS_BIT == 2
+        && EMCMOT_MOTION_COORD_BIT == 4 && EMCMOT_MOTION_ERROR_BIT == 8
+        && EMCMOT_MOTION_TELEOP_BIT == 16, "Rust motion flags");
+_Static_assert(EMCMOT_JOINT_ENABLE_BIT == 1 && EMCMOT_JOINT_ACTIVE_BIT == 2
+        && EMCMOT_JOINT_ERROR_BIT == 8 && EMCMOT_JOINT_MAX_HARD_LIMIT_BIT == 16
+        && EMCMOT_JOINT_MIN_HARD_LIMIT_BIT == 32 && EMCMOT_JOINT_FAULT_BIT == 128,
+        "Rust joint fault flags");
+
+extern void motion_update_mode(const RustModeState *, emcmot_joint_t *, size_t, size_t,
+        double *, size_t, const RustJointFields *, const RustModeOps *);
+#endif
+
 // Mark strings for translation, but defer translation to userspace
 #define _(s) (s)
 
@@ -194,6 +266,76 @@ static void handle_kinematicsSwitch(void);
 *                        PUBLIC FUNCTION CODE                          *
 ************************************************************************/
 
+#ifdef MOTMOD_RUST_JOINTS
+typedef struct {
+    unsigned char *head, *tail;
+    unsigned int *heartbeat;
+    const int *on_soft_limit;
+    const motion_state_t *mode;
+} RustServoState;
+
+typedef struct {
+    void (*read_homing_pins)(void);
+    void (*switch_kinematics)(void);
+    void (*process_inputs)(void);
+    void (*read_cartesian_feedback)(void);
+    void (*process_probe)(void);
+    void (*check_faults)(void);
+    void (*update_mode)(void);
+    int (*jog_inhibited)(void);
+    void (*joint_wheels)(void);
+    void (*axis_wheels)(void);
+    int (*home)(void);
+    void (*request_teleop)(void);
+    void (*generate_commands)(long);
+    void (*compensation)(void);
+    void (*external_offsets)(void);
+    void (*publish_hal)(void);
+    void (*write_homing_pins)(void);
+    void (*publish_status)(void);
+} RustServoOps;
+
+_Static_assert(sizeof(unsigned int) == 4, "Rust servo heartbeat layout");
+extern void motion_servo_cycle(const RustServoState *, const RustServoOps *, long);
+
+static void servo_read_homing(void) { read_homing_in_pins(ALL_JOINTS); }
+static void servo_write_homing(void) { write_homing_out_pins(ALL_JOINTS); }
+static int servo_jog_inhibited(void) { return *emcmot_hal_data->jog_inhibit; }
+static int servo_home(void) { return do_homing(); }
+
+static void servo_axis_wheels(void)
+{
+    axis_handle_jogwheels(GET_MOTION_TELEOP_FLAG(), GET_MOTION_ENABLE_FLAG(), get_homing_is_active());
+}
+
+static void servo_external_offsets(void)
+{
+    *emcmot_hal_data->eoffset_active = axis_plan_external_offsets(servo_period,
+            GET_MOTION_ENABLE_FLAG(), get_allhomed());
+}
+
+static const RustServoOps rust_servo_ops = {
+    .read_homing_pins = servo_read_homing,
+    .switch_kinematics = handle_kinematicsSwitch,
+    .process_inputs = process_inputs,
+    .read_cartesian_feedback = do_forward_kins,
+    .process_probe = process_probe_inputs,
+    .check_faults = check_for_faults,
+    .update_mode = set_operating_mode,
+    .jog_inhibited = servo_jog_inhibited,
+    .joint_wheels = handle_jjogwheels,
+    .axis_wheels = servo_axis_wheels,
+    .home = servo_home,
+    .request_teleop = switch_to_teleop_mode,
+    .generate_commands = get_pos_cmds,
+    .compensation = compute_screw_comp,
+    .external_offsets = servo_external_offsets,
+    .publish_hal = output_to_hal,
+    .write_homing_pins = servo_write_homing,
+    .publish_status = update_status,
+};
+#endif
+
 /*
   emcmotController() runs the trajectory and interpolation calculations
   each control cycle
@@ -241,6 +383,16 @@ void emcmotController(void *arg, long period)
         last_period = period;
     }
 
+#ifdef MOTMOD_RUST_JOINTS
+    const RustServoState state = {
+        .head = &emcmotStatus->head,
+        .tail = &emcmotStatus->tail,
+        .heartbeat = &emcmotStatus->heartbeat,
+        .on_soft_limit = &emcmotStatus->on_soft_limit,
+        .mode = &emcmotStatus->motion_state,
+    };
+    motion_servo_cycle(&state, &rust_servo_ops, period);
+#else
     /* increment head count to indicate work in progress */
     emcmotStatus->head++;
     /* here begins the core of the controller */
@@ -273,6 +425,7 @@ void emcmotController(void *arg, long period)
     emcmotStatus->heartbeat++;
     /* set tail to head, to indicate work complete */
     emcmotStatus->tail = emcmotStatus->head;
+#endif
 /* end of controller function */
 }
 
@@ -343,10 +496,86 @@ static void handle_kinematicsSwitch(void) {
     tpSetPos(&emcmotInternal->coord_tp, &emcmotStatus->carte_pos_cmd);
 } //handle_kinematicsSwitch()
 
+#ifndef MOTMOD_RUST_JOINTS
+static void joint_feedback_c(emcmot_joint_t *joint, double motor_feedback, int index_seen, int homed_extra_joint)
+{
+	/* copy data from HAL to joint structure */
+	joint->motor_pos_fb = motor_feedback;
+	/* calculate pos_fb */
+	if (index_seen) {
+	    /* special case - we're homing the joint, and it just
+	       hit the index.  The encoder count might have made a
+	       step change.  The homing code will correct for it
+	       later, so we ignore motor_pos_fb and set pos_fb
+	       to match the commanded value instead. */
+	    joint->pos_fb = joint->pos_cmd;
+	} else {
+	    /* normal case: subtract backlash comp and motor offset */
+	    joint->pos_fb = joint->motor_pos_fb -
+		(joint->backlash_filt + joint->motor_offset);
+	}
+	/* calculate following error */
+	if ( homed_extra_joint ) {
+	    joint->ferror = 0; // not relevant for homed extrajoints
+	} else {
+	    joint->ferror = joint->pos_cmd - joint->pos_fb;
+	}
+	double abs_ferror = fabs(joint->ferror);
+	/* update maximum ferror if needed */
+	if (abs_ferror > joint->ferror_high_mark) {
+	    joint->ferror_high_mark = abs_ferror;
+	}
+
+	/* calculate following error limit */
+	if (joint->vel_limit > 0.0) {
+	    joint->ferror_limit =
+		joint->max_ferror * fabs(joint->vel_cmd) / joint->vel_limit;
+	} else {
+	    joint->ferror_limit = 0;
+	}
+	if (joint->ferror_limit < joint->min_ferror) {
+	    joint->ferror_limit = joint->min_ferror;
+	}
+	/* update following error flag */
+	if (abs_ferror > joint->ferror_limit) {
+	    SET_JOINT_FERROR_FLAG(joint, 1);
+	} else {
+	    SET_JOINT_FERROR_FLAG(joint, 0);
+	}
+
+}
+#endif
+
+#ifdef MOTMOD_RUST_JOINTS
+typedef struct {
+    double feed, rapid, adaptive;
+    int coordinated, free, traverse, reverse;
+    unsigned char feed_hold, feed_inhibit, queued_enables, current_enables;
+} RustFeedInputs;
+
+typedef struct {
+    double scale;
+    unsigned char enables;
+} RustFeedResult;
+
+_Static_assert(SS_ENABLED == 1 && FS_ENABLED == 2 && AF_ENABLED == 4 && FH_ENABLED == 8,
+        "Rust feed enable flags");
+
+extern void motion_feed_scale(const RustFeedInputs *, int (*)(int), RustFeedResult *);
+extern double motion_spindle_scale(unsigned char, double, unsigned char);
+
+static int set_adaptive_direction(int reverse)
+{
+    return tpSetRunDir(&emcmotInternal->coord_tp, reverse ? TC_DIR_REVERSE : TC_DIR_FORWARD);
+}
+#endif
+
 static void process_inputs(void)
 {
     int joint_num, spindle_num;
-    double abs_ferror, scale;
+#ifndef MOTMOD_RUST_JOINTS
+    double scale;
+#endif
     joint_hal_t *joint_data;
     emcmot_joint_t *joint;
     unsigned char enables;
@@ -359,6 +588,30 @@ static void process_inputs(void)
 		emcmotStatus->spindle_status[spindle_num].at_speed =
 				*emcmot_hal_data->spindle[spindle_num].spindle_is_atspeed;
     }
+#ifdef MOTMOD_RUST_JOINTS
+    const RustFeedInputs input = {
+        .feed = emcmotStatus->feed_scale,
+        .rapid = emcmotStatus->rapid_scale,
+        .adaptive = *emcmot_hal_data->adaptive_feed,
+        .coordinated = emcmotStatus->motion_state == EMCMOT_MOTION_COORD,
+        .free = emcmotStatus->motion_state == EMCMOT_MOTION_FREE,
+        .traverse = emcmotStatus->motionType == EMC_MOTION_TYPE_TRAVERSE,
+        .reverse = emcmotInternal->coord_tp.reverse_run,
+        .feed_hold = *emcmot_hal_data->feed_hold,
+        .feed_inhibit = *emcmot_hal_data->feed_inhibit,
+        .queued_enables = emcmotStatus->enables_queued,
+        .current_enables = emcmotStatus->enables_new,
+    };
+    RustFeedResult feed;
+    motion_feed_scale(&input, set_adaptive_direction, &feed);
+    emcmotStatus->net_feed_scale = feed.scale;
+    enables = feed.enables;
+    for (spindle_num = 0; spindle_num < emcmotConfig->numSpindles; spindle_num++) {
+        spindle_status_t *spindle = &emcmotStatus->spindle_status[spindle_num];
+        spindle->net_scale = motion_spindle_scale(enables, spindle->scale,
+                *emcmot_hal_data->spindle[spindle_num].spindle_inhibit);
+    }
+#else
     /* compute net feed and spindle scale factors */
     if ( emcmotStatus->motion_state == EMCMOT_MOTION_COORD ) {
 	/* use the enables that were queued with the current move */
@@ -433,6 +686,8 @@ static void process_inputs(void)
 		emcmotStatus->spindle_status[spindle_num].net_scale = scale;
     }
 
+#endif
+
     /* read and process per-joint inputs */
     for (joint_num = 0; joint_num < ALL_JOINTS ; joint_num++) {
 	/* point to joint HAL data */
@@ -443,50 +698,15 @@ static void process_inputs(void)
 	    /* if joint is not active, skip it */
 	    continue;
 	}
-	/* copy data from HAL to joint structure */
-	joint->motor_pos_fb = *(joint_data->motor_pos_fb);
-	/* calculate pos_fb */
-	if (( get_homing_at_index_search_wait(joint_num) ) &&
-	    ( get_index_enable(joint_num) == 0 )) {
-	    /* special case - we're homing the joint, and it just
-	       hit the index.  The encoder count might have made a
-	       step change.  The homing code will correct for it
-	       later, so we ignore motor_pos_fb and set pos_fb
-	       to match the commanded value instead. */
-	    joint->pos_fb = joint->pos_cmd;
-	} else {
-	    /* normal case: subtract backlash comp and motor offset */
-	    joint->pos_fb = joint->motor_pos_fb -
-		(joint->backlash_filt + joint->motor_offset);
-	}
-	/* calculate following error */
-	if ( IS_EXTRA_JOINT(joint_num) && get_homed(joint_num) ) {
-	    joint->ferror = 0; // not relevant for homed extrajoints
-	} else {
-	    joint->ferror = joint->pos_cmd - joint->pos_fb;
-	}
-	abs_ferror = fabs(joint->ferror);
-	/* update maximum ferror if needed */
-	if (abs_ferror > joint->ferror_high_mark) {
-	    joint->ferror_high_mark = abs_ferror;
-	}
-
-	/* calculate following error limit */
-	if (joint->vel_limit > 0.0) {
-	    joint->ferror_limit =
-		joint->max_ferror * fabs(joint->vel_cmd) / joint->vel_limit;
-	} else {
-	    joint->ferror_limit = 0;
-	}
-	if (joint->ferror_limit < joint->min_ferror) {
-	    joint->ferror_limit = joint->min_ferror;
-	}
-	/* update following error flag */
-	if (abs_ferror > joint->ferror_limit) {
-	    SET_JOINT_FERROR_FLAG(joint, 1);
-	} else {
-	    SET_JOINT_FERROR_FLAG(joint, 0);
-	}
+        double motor_feedback = *joint_data->motor_pos_fb;
+        int index_seen = get_homing_at_index_search_wait(joint_num) && !get_index_enable(joint_num);
+        int homed_extra_joint = IS_EXTRA_JOINT(joint_num) && get_homed(joint_num);
+#ifdef MOTMOD_RUST_JOINTS
+        motion_joint_feedback(joint, motor_feedback, index_seen,
+                homed_extra_joint, &rust_joint_io);
+#else
+        joint_feedback_c(joint, motor_feedback, index_seen, homed_extra_joint);
+#endif
 
 	/* read limit switches */
 	if (*(joint_data->pos_lim_sw)) {
@@ -675,9 +895,87 @@ static void do_forward_kins(void)
     }
 }
 
+#ifdef MOTMOD_RUST_JOINTS
+typedef struct {
+    int *previous, *value, *probing, *tripped;
+    EMCMOT_MOTION_FLAG *flags;
+    EmcPose *position;
+    const EmcPose *feedback;
+} RustProbeState;
+
+typedef struct {
+    int pin, probe_type, queue_depth, probe_move, inhibit_home_error, inhibit_jog_error;
+} RustProbeInputs;
+
+typedef struct {
+    void (*abort_trajectory)(void);
+    int (*homing)(int);
+    void (*cancel_homing)(int);
+    int (*abort_axis_jogs)(void);
+} RustProbeOps;
+
+_Static_assert(sizeof(EmcPose) == 9 * sizeof(double) && offsetof(EmcPose, u) == 6 * sizeof(double),
+        "Rust probe position layout");
+extern int motion_probe_cycle(const RustProbeState *, const RustProbeInputs *, emcmot_joint_t *,
+        size_t, const RustJointFields *, const RustProbeOps *);
+
+static void probe_abort_trajectory(void)
+{
+    tpAbort(&emcmotInternal->coord_tp);
+}
+
+static int probe_homing(int joint_num)
+{
+    return get_homing(joint_num);
+}
+
+static void probe_cancel_homing(int joint_num)
+{
+    do_cancel_homing(joint_num);
+}
+
+static int probe_abort_axis_jogs(void)
+{
+    return axis_jog_abort_all(1);
+}
+#endif
+
 static void process_probe_inputs(void)
 {
     static int old_probeVal = 0;
+#ifdef MOTMOD_RUST_JOINTS
+    static const RustProbeOps ops = {
+        .abort_trajectory = probe_abort_trajectory,
+        .homing = probe_homing,
+        .cancel_homing = probe_cancel_homing,
+        .abort_axis_jogs = probe_abort_axis_jogs,
+    };
+    const RustProbeState state = {
+        .previous = &old_probeVal,
+        .value = &emcmotStatus->probeVal,
+        .probing = &emcmotStatus->probing,
+        .tripped = &emcmotStatus->probeTripped,
+        .flags = &emcmotStatus->motionFlag,
+        .position = &emcmotStatus->probedPos,
+        .feedback = &emcmotStatus->carte_pos_fb,
+    };
+    const RustProbeInputs inputs = {
+        .pin = *emcmot_hal_data->probe_input,
+        .probe_type = emcmotStatus->probe_type,
+        .queue_depth = tpQueueDepth(&emcmotInternal->coord_tp),
+        .probe_move = emcmotStatus->motionType == EMC_MOTION_TYPE_PROBING,
+        .inhibit_home_error = emcmotConfig->inhibit_probe_home_error,
+        .inhibit_jog_error = emcmotConfig->inhibit_probe_jog_error,
+    };
+    switch (motion_probe_cycle(&state, &inputs, joints, NO_OF_KINS_JOINTS, &rust_joint, &ops)) {
+    case 1: reportError(_("G38.2 move finished without making contact.")); break;
+    case 2: reportError(_("G38.4 move finished without breaking contact.")); break;
+    case 3: reportError(_("Probe tripped during non-probe move.")); break;
+    case 4: reportError(_("Probe tripped during homing motion.")); break;
+    case 5: reportError(_("Probe tripped during a joint jog.")); break;
+    case 6: reportError(_("Probe tripped during a coordinate jog.")); break;
+    }
+#else
     unsigned char probe_type = emcmotStatus->probe_type;
 
     // don't error
@@ -776,10 +1074,68 @@ static void process_probe_inputs(void)
         }
     }
     old_probeVal = emcmotStatus->probeVal;
+#endif
 }
+
+#ifdef MOTMOD_RUST_JOINTS
+typedef struct {
+    size_t joint_count, spindle_count, misc_count;
+    int enabled, enable_input;
+    unsigned int override_mask;
+} RustFaultInputs;
+
+typedef struct {
+    int (*homing)(int);
+    int (*spindle_fault)(int);
+    int (*misc_fault)(int);
+    void (*report)(int, int);
+} RustFaultOps;
+
+extern void motion_check_faults(emcmot_joint_t *, int *, const RustFaultInputs *,
+        const RustJointFields *, const RustFaultOps *);
+
+static int read_spindle_fault(int index)
+{
+    return emcmotStatus->spindle_status[index].fault;
+}
+
+static int read_misc_fault(int index)
+{
+    return emcmotStatus->misc_error[index];
+}
+
+static void report_servo_fault(int kind, int index)
+{
+    switch (kind) {
+    case 0: reportError(_("motion stopped by enable input")); break;
+    case 1: reportError(_("spindle %d amplifier fault"), index); break;
+    case 2: reportError(_("joint %d on limit switch error"), index); break;
+    case 3: reportError(_("joint %d amplifier fault"), index); break;
+    case 4: reportError(_("joint %d following error"), index); break;
+    case 5: reportError(_("Motion Stopped by misc error %d"), index); break;
+    }
+}
+#endif
 
 static void check_for_faults(void)
 {
+#ifdef MOTMOD_RUST_JOINTS
+    static const RustFaultOps ops = {
+        .homing = probe_homing,
+        .spindle_fault = read_spindle_fault,
+        .misc_fault = read_misc_fault,
+        .report = report_servo_fault,
+    };
+    const RustFaultInputs input = {
+        .joint_count = ALL_JOINTS,
+        .spindle_count = emcmotConfig->numSpindles,
+        .misc_count = emcmotConfig->numMiscError > 0 ? emcmotConfig->numMiscError : 0,
+        .enabled = GET_MOTION_ENABLE_FLAG(),
+        .enable_input = *emcmot_hal_data->enable,
+        .override_mask = emcmotStatus->overrideLimitMask,
+    };
+    motion_check_faults(joints, &emcmotInternal->enabling, &input, &rust_joint, &ops);
+#else
     int joint_num, spindle_num, error_num;
     emcmot_joint_t *joint;
     int neg_limit_override, pos_limit_override;
@@ -856,10 +1212,90 @@ static void check_for_faults(void)
         emcmotInternal->enabling = 0;
       }
     }
+#endif
 }
+
+#ifdef MOTMOD_RUST_JOINTS
+static void mode_clear_trajectory(void)
+{
+    tpClear(&emcmotInternal->coord_tp);
+}
+
+static void mode_abort_axis_jogs(void)
+{
+    axis_jog_abort_all(1);
+}
+
+static void mode_cancel_homing(int joint_num)
+{
+    do_cancel_homing(joint_num);
+}
+
+static void mode_set_trajectory_position(void)
+{
+    tpSetPos(&emcmotInternal->coord_tp, &emcmotStatus->carte_pos_cmd);
+}
+
+static void mode_prepare_enable(void)
+{
+    if (*emcmot_hal_data->eoffset_limited) {
+        reportError("Note: Motion enabled after reaching a coordinate soft limit with active external offsets");
+        *emcmot_hal_data->eoffset_limited = 0;
+    }
+    axis_initialize_external_offsets();
+    mode_set_trajectory_position();
+}
+
+static void mode_sync_teleop_position(int offset)
+{
+    axis_sync_teleop_tp_to_carte_pos(offset, pcmd_p);
+}
+
+static void mode_remove_external_offsets(void)
+{
+    axis_apply_ext_offsets_to_carte_pos(-1, pcmd_p);
+}
+
+static int mode_external_offsets_active(void)
+{
+    return *emcmot_hal_data->eoffset_active;
+}
+
+static void mode_finish_entering_teleop(const double *positions)
+{
+    kinematicsForward(positions, &emcmotStatus->carte_pos_cmd, &fflags, &iflags);
+    mode_sync_teleop_position(-1);
+}
+#endif
 
 static void set_operating_mode(void)
 {
+#ifdef MOTMOD_RUST_JOINTS
+    static const RustModeOps ops = {
+        .clear_trajectory = mode_clear_trajectory,
+        .abort_axis_jogs = mode_abort_axis_jogs,
+        .cancel_homing = mode_cancel_homing,
+        .prepare_enable = mode_prepare_enable,
+        .set_trajectory_position = mode_set_trajectory_position,
+        .sync_teleop_position = mode_sync_teleop_position,
+        .remove_external_offsets = mode_remove_external_offsets,
+        .external_offsets_active = mode_external_offsets_active,
+        .finish_entering_teleop = mode_finish_entering_teleop,
+    };
+    const RustModeState state = {
+        .flags = &emcmotStatus->motionFlag,
+        .mode = &emcmotStatus->motion_state,
+        .enabling = &emcmotInternal->enabling,
+        .coordinating = &emcmotInternal->coordinating,
+        .teleoperating = &emcmotInternal->teleoperating,
+        .overriding = &emcmotInternal->overriding,
+        .override_mask = &emcmotStatus->overrideLimitMask,
+        .coord_cubic_active = &coord_cubic_active,
+    };
+    double positions[EMCMOT_MAX_JOINTS];
+    motion_update_mode(&state, joints, ALL_JOINTS, NO_OF_KINS_JOINTS,
+            positions, EMCMOT_MAX_JOINTS, &rust_joint, &ops);
+#else
     int joint_num;
     emcmot_joint_t *joint;
     double positions[EMCMOT_MAX_JOINTS];
@@ -1031,10 +1467,77 @@ static void set_operating_mode(void)
     } else {
 	emcmotStatus->motion_state = EMCMOT_MOTION_FREE;
     }
+#endif
 } //set_operating_mode
+
+#ifdef MOTMOD_RUST_JOINTS
+typedef struct {
+    double feed_scale, scale, acceleration_fraction;
+    int joint, count;
+    EMCMOT_MOTION_FLAG flags;
+    int first_pass, enable, velocity_mode;
+} RustWheelInputs;
+
+typedef struct {
+    int (*homing_active)(void);
+    int (*requires_unlock)(int);
+    int (*synchronized_home)(int);
+    void (*refresh_limits)(emcmot_joint_t *, int);
+    void (*clear_home)(int);
+} RustWheelOps;
+
+extern int motion_joint_wheel(emcmot_joint_t *, const RustWheelInputs *,
+        const RustJointFields *, const RustWheelOps *);
+
+static int wheel_homing_active(void) { return get_homing_is_active(); }
+static int wheel_requires_unlock(int joint) { return get_home_needs_unlock_first(joint); }
+static int wheel_synchronized_home(int joint) { return get_home_is_synchronized(joint); }
+#endif
 
 static void handle_jjogwheels(void)
 {
+#ifdef MOTMOD_RUST_JOINTS
+    static int first_pass = 1;
+    static const RustWheelOps ops = {
+        .homing_active = wheel_homing_active,
+        .requires_unlock = wheel_requires_unlock,
+        .synchronized_home = wheel_synchronized_home,
+        .refresh_limits = refresh_jog_limits,
+        .clear_home = clearHomes,
+    };
+    for (int joint = 0; joint < ALL_JOINTS; joint++) {
+        const joint_hal_t *hal = &emcmot_hal_data->joint[joint];
+        const RustWheelInputs inputs = {
+            .feed_scale = emcmotStatus->net_feed_scale,
+            .scale = *hal->jjog_scale,
+            .acceleration_fraction = *hal->jjog_accel_fraction,
+            .joint = joint,
+            .count = *hal->jjog_counts,
+            .flags = emcmotStatus->motionFlag,
+            .first_pass = first_pass,
+            .enable = *hal->jjog_enable,
+            .velocity_mode = *hal->jjog_vel_mode,
+        };
+        int result = motion_joint_wheel(&joints[joint], &inputs, &rust_joint, &ops);
+        if (result == 1) {
+            break;
+        }
+        if (result == 2) {
+            reportError("Can't wheel jog locking joint_num=%d", joint);
+        } else if (result == 3) {
+            int sequence = get_home_sequence(joint);
+            if (emcmotConfig->kinType == KINEMATICS_IDENTITY) {
+                rtapi_print_msg(RTAPI_MSG_ERR,
+                    "Homing is REQUIRED to wheel jog requested coordinate\n"
+                    "because joint (%d) home_sequence is synchronized (%d)\n", joint, sequence);
+            } else {
+                rtapi_print_msg(RTAPI_MSG_ERR,
+                    "Cannot wheel jog joint %d because home_sequence synchronized (%d)\n", joint, sequence);
+            }
+        }
+    }
+    first_pass = 0;
+#else
     int joint_num;
     emcmot_joint_t *joint;
     joint_hal_t *joint_data;
@@ -1173,6 +1676,7 @@ static void handle_jjogwheels(void)
 
     // done with initialization, do the whole thing from now on
     first_pass = 0;
+#endif
 }
 
 static void get_pos_cmds(long period)
@@ -1180,7 +1684,11 @@ static void get_pos_cmds(long period)
     int joint_num, result;
     emcmot_joint_t *joint;
     double positions[EMCMOT_MAX_JOINTS];
+#ifndef MOTMOD_RUST_JOINTS
     double vel_lim;
+#else
+    bool commands_ready = true;
+#endif
 
     /* used in teleop mode to compute the max accell requested */
     int onlimit = 0;
@@ -1216,6 +1724,16 @@ static void get_pos_cmds(long period)
             // extra joint is not managed herein after homing:
             if (IS_EXTRA_JOINT(joint_num) && get_homed(joint_num)) continue;
 
+#ifdef MOTMOD_RUST_JOINTS
+            double fraction = joint->wheel_jjog_active
+                ? *emcmot_hal_data->joint[joint_num].jjog_accel_fraction : 1.0;
+            if (motion_joint_free(joint, emcmotStatus->acc, fraction, servo_period, &rust_joint)) {
+                SET_MOTION_INPOS_FLAG(0);
+                if (emcmotStatus->overrideLimitMask) {
+                    emcmotInternal->overriding = 1;
+                }
+            }
+#else
 	    if(joint->acc_limit > emcmotStatus->acc)
 		joint->acc_limit = emcmotStatus->acc;
 	    /* compute joint velocity limit */
@@ -1274,6 +1792,7 @@ static void get_pos_cmds(long period)
 		joint->kb_jjog_active = 0;
 		joint->wheel_jjog_active = 0;
             }
+#endif
 	}//for loop for joints
 	/* if overriding is true and we're in position, the jog
 	   is complete, and the limits should be re-enabled */
@@ -1349,6 +1868,23 @@ static void get_pos_cmds(long period)
 	    /* OUTPUT KINEMATICS - convert to joints in local array */
 	    result = kinematicsInverse(&emcmotStatus->carte_pos_cmd, positions,
 		&iflags, &fflags);
+#ifdef MOTMOD_RUST_JOINTS
+            if (result != 0) {
+                reportError(_("kinematicsInverse failed"));
+                SET_MOTION_ERROR_FLAG(1);
+                emcmotInternal->enabling = 0;
+                commands_ready = false;
+                break;
+            }
+            int invalid = motion_joint_queue_point(joints, positions, NO_OF_KINS_JOINTS, 0, &rust_joint);
+            if (invalid >= 0) {
+                reportError(_("kinematicsInverse gave non-finite joint location on joint %d"), invalid);
+                SET_MOTION_ERROR_FLAG(1);
+                emcmotInternal->enabling = 0;
+                commands_ready = false;
+                break;
+            }
+#else
 	    if(result == 0)
 	    {
 		/* copy to joint structures and spline them up */
@@ -1377,17 +1913,24 @@ static void get_pos_cmds(long period)
 	       emcmotInternal->enabling = 0;
 	       break;
 	    }
+#endif
 
 	    /* END OF OUTPUT KINS */
 	} // while
 	/* there is data in the interpolators */
 	/* run interpolation */
+#ifdef MOTMOD_RUST_JOINTS
+        if (commands_ready) {
+            motion_joint_interpolate(joints, NO_OF_KINS_JOINTS, &rust_joint);
+        }
+#else
 	for (joint_num = 0; joint_num < NO_OF_KINS_JOINTS; joint_num++) {
 	    /* point to joint struct */
 	    joint = &joints[joint_num];
 	    /* interpolate to get new position and velocity */
 	    joint->pos_cmd = cubicInterpolate(&(joint->cubic), 0, &(joint->vel_cmd), &(joint->acc_cmd), 0);
 	}
+#endif
 	/* report motion status */
 	SET_MOTION_INPOS_FLAG(0);
 	if (tpIsDone(&emcmotInternal->coord_tp)) {
@@ -1416,6 +1959,21 @@ static void get_pos_cmds(long period)
 	/* OUTPUT KINEMATICS - convert to joints in local array */
 	result = kinematicsInverse(&emcmotStatus->carte_pos_cmd, positions, &iflags, &fflags);
 
+#ifdef MOTMOD_RUST_JOINTS
+        if (result != 0) {
+            reportError(_("kinematicsInverse failed"));
+            SET_MOTION_ERROR_FLAG(1);
+            emcmotInternal->enabling = 0;
+            break;
+        }
+        joint_num = motion_joint_queue_point(joints, positions, NO_OF_KINS_JOINTS, 1, &rust_joint);
+        if (joint_num >= 0) {
+            reportError(_("kinematicsInverse gave non-finite joint location on joint %d"), joint_num);
+            SET_MOTION_ERROR_FLAG(1);
+            emcmotInternal->enabling = 0;
+            break;
+        }
+#else
 	/* copy to joint structures and spline them up */
 	if(result == 0)
 	{
@@ -1447,6 +2005,7 @@ static void get_pos_cmds(long period)
 	   break;
 	}
 
+#endif
 
 	/* END OF OUTPUT KINS */
 
@@ -1464,6 +2023,9 @@ static void get_pos_cmds(long period)
 	/* set position commands to match feedbacks, this avoids
 	   disturbances and/or following errors when enabling */
 	emcmotStatus->carte_pos_cmd = emcmotStatus->carte_pos_fb;
+#ifdef MOTMOD_RUST_JOINTS
+        motion_joint_hold_feedback(joints, ALL_JOINTS, &rust_joint);
+#else
 	for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
 	    /* point to joint struct */
 	    joint = &joints[joint_num];
@@ -1473,6 +2035,7 @@ static void get_pos_cmds(long period)
 	    joint->vel_cmd = 0.0;
 	    joint->acc_cmd = 0.0;
 	}
+#endif
 
 	break;
     default:
@@ -1499,6 +2062,13 @@ static void get_pos_cmds(long period)
 	    continue;
         }
 
+#ifdef MOTMOD_RUST_JOINTS
+        int limit = motion_joint_soft_limit(joint, &rust_joint);
+        if (limit != 0) {
+            joint_limit[joint_num][limit > 0] = 1;
+            onlimit = 1;
+        }
+#else
 	/* check for soft limits */
 	if (joint->pos_cmd > joint->max_pos_limit + 0.000000000001) {
 	    joint_limit[joint_num][1] = 1;
@@ -1508,6 +2078,7 @@ static void get_pos_cmds(long period)
 	    joint_limit[joint_num][0] = 1;
             onlimit = 1;
         }
+#endif
     }
     if ( onlimit ) {
 	if ( ! emcmotStatus->on_soft_limit ) {
@@ -1657,23 +2228,11 @@ Their exact contents and meaning are as follows:
 
 */
 
-static void compute_screw_comp(void)
+#ifndef MOTMOD_RUST_JOINTS
+static void joint_compensate_c(emcmot_joint_t *joint, double period, double feed_scale)
 {
-    int joint_num;
-    emcmot_joint_t *joint;
     emcmot_comp_t *comp;
-    double dpos;
-    double a_max, v_max, v, s_to_go, ds_stop, ds_vel, ds_acc, dv_acc;
-
-
-    /* compute the correction */
-    for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
-        /* point to joint struct */
-        joint = &joints[joint_num];
-	if (!GET_JOINT_ACTIVE_FLAG(joint)) {
-	    /* if joint is not active, skip it */
-	    continue;
-	}
+    double dpos, a_max, v_max, v, s_to_go, ds_stop, ds_vel, ds_acc, dv_acc;
 	/* point to compensation data */
 	comp = &(joint->comp);
 	if ( comp->entries > 0 ) {
@@ -1750,22 +2309,22 @@ static void compute_screw_comp(void)
 	 * (together) but this requires some interaction that
 	 * isn't implemented yet.
 	 */
-        v_max = 0.5 * joint->vel_limit * emcmotStatus->net_feed_scale;
+        v_max = 0.5 * joint->vel_limit * feed_scale;
         a_max = 0.5 * joint->acc_limit;
         v = joint->backlash_vel;
         if (joint->backlash_corr >= joint->backlash_filt) {
             s_to_go = joint->backlash_corr - joint->backlash_filt; /* abs val */
             if (s_to_go > 0) {
                 // off target, need to move
-                ds_vel  = v * servo_period;           /* abs val */
-                dv_acc  = a_max * servo_period;       /* abs val */
+                ds_vel  = v * period;           /* abs val */
+                dv_acc  = a_max * period;       /* abs val */
                 ds_stop = 0.5 * (v + dv_acc) *
 		                (v + dv_acc) / a_max; /* abs val */
                 if (s_to_go <= ds_stop + ds_vel) {
                     // ramp down
                     if (v > dv_acc) {
                         // decellerate one period
-                        ds_acc = 0.5 * dv_acc * servo_period; /* abs val */
+                        ds_acc = 0.5 * dv_acc * period; /* abs val */
                         joint->backlash_vel  -= dv_acc;
                         joint->backlash_filt += ds_vel - ds_acc;
                     } else {
@@ -1777,7 +2336,7 @@ static void compute_screw_comp(void)
                     if (v + dv_acc > v_max) {
                         dv_acc = v_max - v;                /* abs val */
                     }
-                    ds_acc  = 0.5 * dv_acc * servo_period; /* abs val */
+                    ds_acc  = 0.5 * dv_acc * period; /* abs val */
                     ds_stop = 0.5 * (v + dv_acc) *
                                     (v + dv_acc) / a_max;  /* abs val */
                     if (s_to_go > ds_stop + ds_vel + ds_acc) {
@@ -1798,15 +2357,15 @@ static void compute_screw_comp(void)
             s_to_go = joint->backlash_filt - joint->backlash_corr; /* abs val */
             if (s_to_go > 0) {
                 // off target, need to move
-                ds_vel  = -v * servo_period;          /* abs val */
-                dv_acc  = a_max * servo_period;       /* abs val */
+                ds_vel  = -v * period;          /* abs val */
+                dv_acc  = a_max * period;       /* abs val */
                 ds_stop = 0.5 * (v - dv_acc) *
 			        (v - dv_acc) / a_max; /* abs val */
                 if (s_to_go <= ds_stop + ds_vel) {
                     // ramp down
                     if (-v > dv_acc) {
                         // decellerate one period
-                        ds_acc = 0.5 * dv_acc * servo_period; /* abs val */
+                        ds_acc = 0.5 * dv_acc * period; /* abs val */
                         joint->backlash_vel  += dv_acc;   /* decrease */
                         joint->backlash_filt -= ds_vel - ds_acc;
                     } else {
@@ -1818,7 +2377,7 @@ static void compute_screw_comp(void)
                     if (-v + dv_acc > v_max) {
                         dv_acc = v_max + v;               /* abs val */
                     }
-                    ds_acc = 0.5 * dv_acc * servo_period; /* abs val */
+                    ds_acc = 0.5 * dv_acc * period; /* abs val */
                     ds_stop = 0.5 * (v - dv_acc) *
                                     (v - dv_acc) / a_max; /* abs val */
                     if (s_to_go > ds_stop + ds_vel + ds_acc) {
@@ -1836,8 +2395,22 @@ static void compute_screw_comp(void)
                 joint->backlash_filt = joint->backlash_corr;
             }
         }
-        /* backlash (and motor offset) will be applied to output later */
-        /* end of joint loop */
+}
+#endif
+
+static void compute_screw_comp(void)
+{
+    for (int joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
+        emcmot_joint_t *joint = &joints[joint_num];
+        if (!GET_JOINT_ACTIVE_FLAG(joint)) {
+            continue;
+        }
+#ifdef MOTMOD_RUST_JOINTS
+        motion_joint_compensate(joint, &joint->comp, servo_period,
+                emcmotStatus->net_feed_scale, &rust_joint_io);
+#else
+        joint_compensate_c(joint, servo_period, emcmotStatus->net_feed_scale);
+#endif
     }
 }
 

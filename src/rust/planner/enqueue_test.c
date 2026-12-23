@@ -179,11 +179,43 @@ static void check_wrapped_tail(void) {
     CHECK(storage[0].maxaccel==10. && fabs(storage[0].maxvel-1./.6)<1e-12);
     CHECK(storage[2].finalvel>0. && !storage[3].finalvel);
 }
+// Measure motion at the commanded positions, independently of reported limits.
+static void check_axis_motion(void) {
+    TC_STRUCT storage[8]={0}, line=move(0,0);
+    TP_STRUCT tp={.cycleTime=.001,.vLimit=4.,.currentPos={.tran={-1,0,0}}};
+    Runtime r;
+    PlannerLimits limits={{.5,1.,1.},{10.,20.,20.},4,50};
+    PlannerStatus status={0};
+    int mode;
+    CHECK(!tcqCreate(&tp.queue,8,storage));
+    CHECK(!runtime_init(&tp,&r,sizeof r,PLANNER_ABI_VERSION));
+    CHECK(!runtime_configure(&tp,&r,&limits));
+    line.term_cond=TC_TERM_COND_STOP;
+    CHECK(!runtime_enqueue(&tp,&r,&line,&mode));
+    double previous=0., peak=0.;
+    for(int tick=0;tp.queue._len;tick++) {
+        CHECK(tick<3000);
+        if(tick==400) CHECK(!runtime_command(&tp,PLANNER_PAUSE));
+        if(tick==600) CHECK(!runtime_command(&tp,PLANNER_RESUME));
+        double x=tp.currentPos.tran.x;
+        CHECK(!runtime_cycle(&tp,&r,1000000,&status));
+        double vx=(tp.currentPos.tran.x-x)/tp.cycleTime;
+        CHECK(vx>=-1e-10 && vx<=limits.velocity[0]+1e-10);
+        CHECK(fabs(vx-previous)<=limits.acceleration[0]*tp.cycleTime+1e-10);
+        if(tick>=500 && tick<600) CHECK(status.paused && vx==0.);
+        peak=fmax(peak,vx);
+        previous=vx;
+    }
+    CHECK(peak>.49 && fabs(tp.currentPos.tran.x)<1e-10);
+    CHECK(previous<=limits.acceleration[0]*tp.cycleTime+1e-10);
+}
 int main(void){
     for(scenario=0;scenario<13;scenario++) check_path();
     check_lookahead();
     scenario++;
     check_wrapped_tail();
-    puts("15 automatic enqueue and runtime interface scenarios passed");
+    scenario++;
+    check_axis_motion();
+    puts("16 automatic enqueue and runtime interface scenarios passed");
     return 0;
 }

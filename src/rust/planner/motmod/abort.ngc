@@ -1,0 +1,6 @@
+(Abort during first line, before synchronized output on second line)
+G21 G17 G90 G94 G64 P0.002 Q0
+G1 X0.20 F30
+M62 P0
+G1 Y0.20
+M2

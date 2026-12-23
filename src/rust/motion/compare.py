@@ -1,6 +1,7 @@
 """Offline differential test against the exact C sources and public headers."""
 from pathlib import Path
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -32,3 +33,35 @@ with tempfile.TemporaryDirectory() as td:
                 raise SystemExit(f"Mismatch at cycle {i}: {a!r} != {b!r}")
         raise SystemExit("Trace length mismatch")
     print(len(actual.splitlines()), "cycles matched, including motion and cubic outputs")
+
+    if sys.platform.startswith("linux"):
+        control = (src / "emc/motion/control.c").read_text()
+        stock_functions = []
+        for name in ("joint_feedback_c", "joint_compensate_c"):
+            match = re.search(rf"^static void {name}\(.*?^}}", control, re.M | re.S)
+            if match is None:
+                raise SystemExit(f"Cannot extract C baseline {name}")
+            stock_functions.append(match[0])
+        includes = ["emc/tp", "emc/motion", "emc/nml_intf", "emc/kinematics",
+                    "libnml/posemath", "rtapi", "hal"]
+        # Use real motion and posemath types rather than the cubic-only stubs.
+        header_dir = work / "headers"
+        header_dir.mkdir()
+        (header_dir / "joint_stock.inc").write_text("\n\n".join(stock_functions) + "\n")
+        joint_cmd = [cc, "-O2", "-ffp-contract=off", "-DULAPI", "-DUSPACE",
+                     "-I", str(header_dir), *[f"-I{src / path}" for path in includes],
+                     str(here / "joint_trace.c")]
+
+        def joint_trace(name, *args):
+            exe = work / name
+            subprocess.run([*joint_cmd, *map(str, args), *link, "-lm", "-o", str(exe)], check=True)
+            return subprocess.check_output([str(exe)]).splitlines()
+
+        expected = joint_trace("stock-joint", "-DSTOCK")
+        actual = joint_trace("rust-joint", obj)
+        if expected != actual:
+            for i, (a, b) in enumerate(zip(expected, actual)):
+                if a != b:
+                    raise SystemExit(f"Joint I/O mismatch at sample {i}: {a!r} != {b!r}")
+            raise SystemExit("Joint I/O trace length mismatch")
+        print(len(actual), "cycles matched, including joint feedback and compensation")

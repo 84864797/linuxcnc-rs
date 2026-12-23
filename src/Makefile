@@ -1252,7 +1252,7 @@ EXTRA_CFLAGS += -fPIC -Os
 RTOBJS := $(sort $(foreach mod,$(obj-m),$(call TORTOBJS,$(mod))))
 RTDEPS := $(sort $(RTOBJS:.o=.d))
 
-modules: $(patsubst %.o,../rtlib/%.so,$(obj-m))
+modules: $(patsubst %.o,../rtlib/%.so,$(filter-out tpmod.o,$(obj-m))) ../rtlib/tpmod_rust.so
 ../rtlib/%.so:
 	$(ECHO) Linking $@
 	$(Q)ld -d -r -o objects/$*.tmp $^
@@ -1273,6 +1273,13 @@ $(sort $(RTOBJS)) : objects/rt%.o : %.c
 		$(EXTRA_CFLAGS) \
 		-MP -MD -MF "${@:.o=.d}" -MT "$@" \
 		$< -o $@
+include rust/planner/tpmod/module.mk
+include rust/motion/module.mk
+else
+.PHONY: rust-planner
+rust-planner:
+	@echo "The Rust trajectory planner requires a USPACE build." >&2
+	@exit 1
 endif
 
 ifeq ($(BUILD_SYS),normal)
@@ -1336,7 +1343,9 @@ endif
 ../rtlib/opto_ac5$(MODULE_EXT): $(addprefix objects/rt,$(opto_ac5-objs))
 ../rtlib/scope_rt$(MODULE_EXT): $(addprefix objects/rt,$(scope_rt-objs))
 ../rtlib/hal_lib$(MODULE_EXT): $(addprefix objects/rt,$(hal_lib-objs))
+ifneq ($(BUILD_SYS),uspace)
 ../rtlib/motmod$(MODULE_EXT): $(addprefix objects/rt,$(motmod-objs))
+endif
 ../rtlib/tpmod$(MODULE_EXT): $(addprefix objects/rt,$(tpmod-objs))
 ../rtlib/homemod$(MODULE_EXT): $(addprefix objects/rt,$(homemod-objs))
 ../rtlib/trivkins$(MODULE_EXT): $(addprefix objects/rt,$(trivkins-objs))

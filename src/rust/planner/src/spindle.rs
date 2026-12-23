@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Offline preprocessing before a trajectory tick. No hardware access.
+//! Spindle synchronization and rigid tap preprocessing. No direct HAL access.
 use crate::geometry::{Line, Tap};
 use crate::path::{root, Segment};
 
@@ -9,6 +9,64 @@ const REVERSING: i32 = 2;
 const RETRACTION: i32 = 3;
 const FINAL_REVERSAL: i32 = 4;
 const FINAL_PLACEMENT: i32 = 5;
+
+/// Return the next rigid tap phase from the current travel and encoder sample.
+#[no_mangle]
+pub extern "C" fn planner_rigid_tap_state(
+    state: i32, progress: f64, reversal: f64, pos: f64, previous: f64,
+) -> i32 {
+    match state {
+        START | TAPPING if progress >= reversal => REVERSING,
+        START => TAPPING,
+        REVERSING if pos < previous => RETRACTION,
+        RETRACTION if progress >= reversal => FINAL_REVERSAL,
+        FINAL_REVERSAL if pos > previous => FINAL_PLACEMENT,
+        _ => state,
+    }
+}
+
+/// Spindle speed is measured in revolutions per second and pitch in units per revolution.
+#[no_mangle]
+pub extern "C" fn planner_spindle_velocity(speed: f64, pitch: f64, overlap_progress: f64) -> f64 {
+    speed.abs() * pitch - overlap_progress
+}
+
+/// Compute the position-synchronized feed from the measured spindle phase.
+/// # Safety
+/// Offset and catch-up count refer to distinct initialized planner state.
+#[no_mangle]
+pub unsafe extern "C" fn planner_spindle_position(
+    period: f64,
+    revs: f64,
+    previous_revs: f64,
+    pitch: f64,
+    progress: f64,
+    overlap_progress: f64,
+    velocity: f64,
+    max_velocity: f64,
+    accel_limit: f64,
+    offset: &mut f64,
+    catch_up: &mut i32,
+) -> f64 {
+    let target = if *catch_up != 0 {
+        let dt = period.max(1e-12) * *catch_up as f64;
+        *catch_up = catch_up.saturating_add(1);
+        let commanded = revs / dt * pitch;
+        if velocity >= commanded {
+            *offset = revs - progress / pitch;
+            *catch_up = 0;
+            commanded
+        } else {
+            max_velocity
+        }
+    } else {
+        let error = (revs - *offset) * pitch - progress - overlap_progress;
+        let correction = root(error.abs() * accel_limit);
+        (revs - previous_revs) / period * pitch
+            + if error < 0. { -correction } else { correction }
+    };
+    if target < 0. { 0. } else { target }
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -26,48 +84,58 @@ pub struct Spindle {
     pub sync_accel: i32,
 }
 
-impl Spindle {
-    fn tap(&mut self, s: &mut Segment, tap: &mut Tap, pos: f64) {
-        let c = &mut s.c;
-        if tap.state == START {
-            self.previous = pos;
-            tap.state = TAPPING;
+pub(crate) enum TapMove {
+    Continue,
+    Retract(f64),
+    Place(f64),
+}
+
+pub(crate) fn signed_phase(feedback: f64, direction: i32) -> f64 {
+    if direction < 0 { -feedback } else { feedback }
+}
+
+impl Tap {
+    pub(crate) fn advance(
+        &mut self, progress: f64, pos: f64, offset: f64, pitch: f64,
+        previous: &mut f64, command: &mut f64,
+    ) -> TapMove {
+        let next = planner_rigid_tap_state(self.state, progress, self.reversal, pos, *previous);
+        if matches!(self.state, START | REVERSING | FINAL_REVERSAL) {
+            *previous = pos;
         }
-        match tap.state {
-            TAPPING if c.progress >= tap.reversal => {
-                self.commanded_speed *= -tap.scale;
-                tap.state = REVERSING;
-            }
+        if next == self.state {
+            return TapMove::Continue;
+        }
+        self.state = next;
+        match next {
             REVERSING => {
-                if pos < self.previous {
-                    tap.spindle_revs = pos + self.offset;
-                    tap.aux = Line::between(tap.xyz.point(c.progress), tap.xyz.start);
-                    tap.reversal = tap.aux.length;
-                    c.length = tap.reversal + 10. * self.pitch;
-                    c.progress = 0.;
-                    tap.state = RETRACTION;
-                }
-                self.previous = pos;
+                *command *= -self.scale;
+                TapMove::Continue
             }
-            RETRACTION if c.progress >= tap.reversal => {
-                self.commanded_speed *= -1. / tap.scale;
-                tap.state = FINAL_REVERSAL;
+            RETRACTION => {
+                self.spindle_revs = pos + offset;
+                self.aux = Line::between(self.xyz.point(progress), self.xyz.start);
+                self.reversal = self.aux.length;
+                TapMove::Retract(self.reversal + 10. * pitch)
             }
             FINAL_REVERSAL => {
-                if pos > self.previous {
-                    tap.aux = Line::between(tap.aux.point(c.progress), tap.xyz.start);
-                    c.length = tap.aux.length;
-                    c.progress = 0.;
-                    s.sync = 0;
-                    c.target = s.maximum;
-                    tap.state = FINAL_PLACEMENT;
-                }
-                self.previous = pos;
+                *command *= -1. / self.scale;
+                TapMove::Continue
             }
-            _ => {}
+            FINAL_PLACEMENT => {
+                self.aux = Line::between(self.aux.point(progress), self.xyz.start);
+                TapMove::Place(self.aux.length)
+            }
+            _ => TapMove::Continue,
         }
     }
 
+    pub(crate) fn tracking_phase(&self, pos: f64) -> f64 {
+        if matches!(self.state, RETRACTION | FINAL_REVERSAL) { self.spindle_revs - pos } else { pos }
+    }
+}
+
+impl Spindle {
     /// Supply a positive period and pitch for position tracking, and nonzero tap scale.
     pub fn update(
         &mut self,
@@ -75,46 +143,44 @@ impl Spindle {
         next: Option<&mut Segment>,
         mut tap: Option<&mut Tap>,
     ) {
-        let pos = if self.direction < 0 {
-            -self.feedback
-        } else {
-            self.feedback
-        };
+        let pos = signed_phase(self.feedback, self.direction);
         if let Some(t) = tap.as_deref_mut() {
-            self.tap(s, t, pos);
+            match t.advance(s.c.progress, pos, self.offset, self.pitch, &mut self.previous, &mut self.commanded_speed) {
+                TapMove::Continue => {}
+                TapMove::Retract(length) => {
+                    s.c.length = length;
+                    s.c.progress = 0.;
+                }
+                TapMove::Place(length) => {
+                    s.c.length = length;
+                    s.c.progress = 0.;
+                    s.sync = 0;
+                    s.c.target = s.maximum;
+                }
+            }
         }
         let extra = next.as_ref().map_or(0., |n| n.c.progress);
         let c = &mut s.c;
         match s.sync {
-            1 => c.target = self.measured_speed.max(-self.measured_speed) * self.pitch - extra,
+            1 => c.target = planner_spindle_velocity(self.measured_speed, self.pitch, extra),
             2 => {
                 let old = self.revs;
-                self.revs = match tap {
-                    Some(t) if matches!(t.state, RETRACTION | FINAL_REVERSAL) => {
-                        t.spindle_revs - pos
-                    }
-                    _ => pos,
+                self.revs = tap.map_or(pos, |t| t.tracking_phase(pos));
+                c.target = unsafe {
+                    planner_spindle_position(
+                        self.period,
+                        self.revs,
+                        old,
+                        self.pitch,
+                        c.progress,
+                        extra,
+                        c.velocity,
+                        s.maximum,
+                        c.limit(),
+                        &mut self.offset,
+                        &mut self.sync_accel,
+                    )
                 };
-                if self.sync_accel != 0 {
-                    let dt = self.period.max(1e-12) * self.sync_accel as f64;
-                    self.sync_accel = self.sync_accel.saturating_add(1);
-                    let target = self.revs / dt * self.pitch;
-                    if c.velocity >= target {
-                        self.offset = self.revs - c.progress / self.pitch;
-                        self.sync_accel = 0;
-                        c.target = target;
-                    } else {
-                        c.target = s.maximum;
-                    }
-                } else {
-                    let error = (self.revs - self.offset) * self.pitch - c.progress - extra;
-                    let correction = root(error.max(-error) * c.limit());
-                    c.target = (self.revs - old) / self.period * self.pitch
-                        + if error < 0. { -correction } else { correction };
-                }
-                if c.target < 0. {
-                    c.target = 0.;
-                }
             }
             _ => return,
         }

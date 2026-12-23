@@ -28,7 +28,11 @@ int rtapi_app_main(void)
 #endif
 
     char* emsg;
-    tpmod_id = hal_init("tpmod"); // dlopen(".../tpmod.so")
+#ifdef TPMOD_RUST_PROFILE
+    tpmod_id = hal_init("tpmod_rust");
+#else
+    tpmod_id = hal_init("tpmod");
+#endif
     if (tpmod_id < 0) {emsg="hal_init()"; goto error;}
 
     hal_ready(tpmod_id);

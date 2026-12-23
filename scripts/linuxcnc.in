@@ -533,7 +533,11 @@ EMCMOT=$retval$MODULE_EXT # add module extension
 # commandline -t option supersedes INI file setting
 if [ -z "$TPMOD" ] ; then
     GetFromIniQuiet TPMOD   TRAJ
-    TPMOD=${retval:-tpmod} #use default if not found
+    if [ "@BUILD_SYS@" = uspace ]; then
+        TPMOD=${retval:-tpmod_rust}
+    else
+        TPMOD=${retval:-tpmod}
+    fi
 fi
 # commandline -m option supersedes INI file setting
 if [ -z "$HOMEMOD" ] ; then

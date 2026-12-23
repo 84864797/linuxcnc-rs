@@ -49,7 +49,7 @@ pub struct Cycle {
 }
 
 impl Cycle {
-    fn remaining(&self) -> f64 {
+    pub(crate) fn remaining(&self) -> f64 {
         if self.reverse != 0 {
             -(0. - self.progress)
         } else {
@@ -103,7 +103,11 @@ impl Cycle {
         }
         let exit = self.exit_speed();
         let a = self.limit();
-        let (acc, desired) = if self.ramp != 0 && self.termination == TANGENT && exit >= VEL_EPS {
+        self.step_resolved(exit, a, self.ramp != 0 && self.termination == TANGENT);
+    }
+
+    fn step_resolved(&mut self, exit: f64, a: f64, tangent_ramp: bool) {
+        let (acc, desired) = if tangent_ramp && exit >= VEL_EPS {
             self.ramp_acceleration(exit, a)
         } else {
             self.trapezoid(exit, a)
@@ -135,6 +139,35 @@ pub unsafe extern "C" fn planner_step(state: *mut Cycle) {
     if let Some(state) = state.as_mut() {
         state.step();
     }
+}
+
+/// Advance one segment using the resolved C planner limits.
+pub(crate) fn step_resolved(
+    period: f64,
+    length: f64,
+    target: f64,
+    exit: f64,
+    accel_limit: f64,
+    tangent_ramp: i32,
+    reverse: i32,
+    progress: &mut f64,
+    velocity: &mut f64,
+    final_decel: &mut i32,
+) -> f64 {
+    let mut cycle = Cycle {
+        period,
+        length,
+        target,
+        progress: *progress,
+        velocity: *velocity,
+        reverse,
+        ..Cycle::default()
+    };
+    cycle.step_resolved(exit, accel_limit, tangent_ramp != 0);
+    *progress = cycle.progress;
+    *velocity = cycle.velocity;
+    *final_decel = cycle.final_decel;
+    cycle.accel
 }
 
 #[test]

@@ -3,9 +3,10 @@
 # Offline only. No HAL, system installation or hardware access.
 set -eu
 cd "$(dirname "$0")/../.."
-for tool in cargo rustc python3 gcc ar; do
+. ./src/rust/toolchain.sh
+for tool in python3 gcc ar; do
     command -v "$tool" >/dev/null || {
-        echo "Missing $tool. Install build-essential python3 rustc cargo." >&2
+        echo "Missing $tool. Install build-essential python3." >&2
         exit 1
     }
 done

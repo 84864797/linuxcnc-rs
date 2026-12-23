@@ -63,6 +63,13 @@ static void lookahead(void) {
 }
 
 static void geometry(void) {
+    TC_STRUCT unknown = {0};
+    EmcPose unchanged = {.tran={1.,2.,3.}, .a=4., .b=5., .c=6., .u=7., .v=8., .w=9.};
+    assert(tcGetPosReal(&unknown, TC_GET_PROGRESS, &unchanged) == TP_ERR_FAIL);
+    assert(unchanged.tran.x == 1. && unchanged.tran.y == 2. && unchanged.tran.z == 3. &&
+           unchanged.a == 4. && unchanged.b == 5. && unchanged.c == 6. &&
+           unchanged.u == 7. && unchanged.v == 8. && unchanged.w == 9.);
+
     for(int k=0;k<120;k++){
         double angle=0.01+0.11*k;
         PmCircle c={.center={1.,-2.,0.5},.rTan={2.,0.,0.},.rPerp={0.,1.2,1.6},
@@ -413,6 +420,14 @@ static void fillet_trace(int k) {
            fabs(v.y-b.uVec.y)<1e-11 && fabs(v.z-b.uVec.z)<1e-11);
     printf("F %d",k); point(arc.start); point(arc.center); point(arc.end);
     point(arc.binormal); point(u); point(v); bits(len); bits(arc.spiral);
+    if (arc.line_length > 0.) {
+        PmCartesian lead;
+        double d = arc.line_length * .5;
+        assert(arcPoint(&arc,d,&lead)==0);
+        assert(fabs(lead.x-(arc.start.x-d))<1e-12 &&
+               lead.y==arc.start.y && lead.z==arc.start.z);
+        point(lead);
+    }
     for(int j=0;j<=10;j++) {
         PmCartesian p;
         double d=arc.line_length+(len-arc.line_length)*j/10.;

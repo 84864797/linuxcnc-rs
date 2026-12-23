@@ -1,8 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Offline motion kernels. No heap, locks, logging or OS calls in the update loop.
+//! Motion kernels for standalone tests and the USPACE motmod build.
+//! The update loop uses no heap, locks, logging or OS calls.
 #![cfg_attr(not(test), no_std)]
 #![allow(non_snake_case)]
+mod axis;
 mod cubic;
+mod command;
+mod feed;
+mod joint;
+mod joint_io;
+mod mode;
+mod probe;
+mod servo;
+mod wheel;
 pub use cubic::*;
 
 extern "C" {

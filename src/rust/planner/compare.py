@@ -157,7 +157,7 @@ static Runtime *fixture;
 """
     yield from functions("tp.c", ["tpResume","tpToggleDIOs","tpUpdateInitialStatus",
         "tpUpdateMovementStatus","tpSetRotaryUnlock","tpGetRotaryIsUnlocked",
-        "tpHandleAbort","tpCheckAtSpeed","tpActivateSegment","tpCompleteSegment",
+        "tpHandleAbort","tpAllSpindlesAtSpeed","tpCheckAtSpeed","tpActivateSegment","tpCompleteSegment",
         "tpHandleEmptyQueue","tpDoParabolicBlending","tpHandleSplitCycle",
         "tpHandleRegularCycle","tpRunCycle"])
     yield """
@@ -251,12 +251,15 @@ def compare(work):
                         *map(str,sources),*link,"-lm","-o",str(exe)],check=True)
         return subprocess.check_output([str(exe)])
     expected = run("stock",TP/"tcq.c",ref)
-    actual = run("rust",HERE/"bridge.c",obj)
+    objects = [obj]
+    for name in ("bridge", "queue_adapter", "blend_adapter"):
+        target = work/(name+".o")
+        subprocess.run([*flags,"-c",str(HERE/(name+".c")),"-o",str(target)],check=True)
+        objects.append(target)
+    actual = run("rust",*objects)
     integration=work/"enqueue.exe"
-    bridge=work/"bridge.o"
     archive=work/"liblinuxcnc_planner_sim.a"
-    subprocess.run([*flags,"-c",str(HERE/"bridge.c"),"-o",str(bridge)],check=True)
-    subprocess.run([os.getenv("AR","ar"),"rcs",str(archive),str(bridge),str(obj)],check=True)
+    subprocess.run([os.getenv("AR","ar"),"rcs",str(archive),*map(str,objects)],check=True)
     subprocess.run([*flags,str(HERE/"enqueue_test.c"),str(archive),
                     *link,"-lm","-o",str(integration)],check=True)
     subprocess.run([str(integration)],check=True)

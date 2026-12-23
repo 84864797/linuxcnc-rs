@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Feed the private motion module's spindle command into the virtual encoder.
+stop
+loadrt limit2 count=1
+setp limit2.0.maxv 100
+net test-spindle-command spindle.0.speed-out-rps => limit2.0.in
+net test-spindle-feedback limit2.0.out => sim-encoder.0.speed spindle.0.speed-in
+addf limit2.0 servo-thread 1
+start

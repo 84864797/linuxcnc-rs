@@ -54,6 +54,7 @@
 * Copyright (c) 2004 All rights reserved.
 ********************************************************************/
 
+#include <stddef.h>
 #include <float.h>
 #include "posemath.h"
 #include "rtapi.h"
@@ -383,7 +384,116 @@ STATIC int is_feed_type(int motion_type)
 
   This function runs with the emcmotCommand struct locked.
   */
-void emcmotCommandHandler_locked(void *arg, long servo_period)
+#ifdef MOTMOD_RUST_JOINTS
+typedef struct {
+    unsigned char *status_head, *status_tail;
+    const unsigned char *config_head;
+    unsigned char *config_tail, *internal_head, *internal_tail;
+    cmd_code_t *echo;
+    int *sequence;
+    cmd_status_t *status;
+} RustCommandState;
+
+typedef struct {
+    int *enabling, *coordinating, *teleoperating;
+    int enable_input, inverse_only, identity, all_homed;
+} RustModeRequest;
+
+_Static_assert(sizeof(cmd_code_t) == sizeof(int) && sizeof(cmd_status_t) == sizeof(int)
+        && EMCMOT_COMMAND_OK == 0, "Rust command layout");
+_Static_assert(EMCMOT_ENABLE == 2 && EMCMOT_DISABLE == 3 && EMCMOT_FREE == 9
+        && EMCMOT_COORD == 10, "Rust mode command values");
+
+extern void motion_command_cycle(const RustCommandState *, int, int, void *, long,
+        int (*)(void *, long));
+extern int motion_request_mode(const RustModeRequest *, int, void (*)(void));
+
+static void command_abort_axis_jogs(void)
+{
+    axis_jog_abort_all(0);
+}
+
+static void command_request_mode(cmd_code_t code)
+{
+    const RustModeRequest request = {
+        .enabling = &emcmotInternal->enabling,
+        .coordinating = &emcmotInternal->coordinating,
+        .teleoperating = &emcmotInternal->teleoperating,
+        .enable_input = *emcmot_hal_data->enable,
+        .inverse_only = emcmotConfig->kinType == KINEMATICS_INVERSE_ONLY,
+        .identity = emcmotConfig->kinType == KINEMATICS_IDENTITY,
+        .all_homed = code == EMCMOT_COORD && get_allhomed(),
+    };
+    switch (motion_request_mode(&request, code, command_abort_axis_jogs)) {
+    case 1: reportError(_("can't enable motion, enable input is false")); break;
+    case 2: reportError(_("all joints must be homed before going into coordinated mode")); break;
+    }
+}
+
+typedef struct {
+    EMCMOT_MOTION_FLAG *flags;
+    int *paused, *stepping;
+    const int *id;
+    int *step_id;
+    emcmot_joint_t *joints;
+    size_t joint_count, joint_width, joint_flags, free_planner;
+} RustRunState;
+
+typedef struct {
+    void (*pause)(void);
+    void (*resume)(void);
+    void (*set_direction)(int);
+    void (*abort_trajectory)(void);
+    void (*abort_axis_jogs)(void);
+    int (*home_idle)(int);
+    void (*cancel_home)(int);
+} RustRunOps;
+
+_Static_assert(EMCMOT_ABORT == 1 && EMCMOT_PAUSE == 4 && EMCMOT_REVERSE == 5
+        && EMCMOT_FORWARD == 6 && EMCMOT_RESUME == 7 && EMCMOT_STEP == 8,
+        "Rust run command values");
+extern int motion_run_command(const RustRunState *, int, const RustRunOps *);
+
+static void command_pause(void) { tpPause(&emcmotInternal->coord_tp); }
+static void command_resume(void) { tpResume(&emcmotInternal->coord_tp); }
+static void command_abort_trajectory(void) { tpAbort(&emcmotInternal->coord_tp); }
+static void command_set_direction(int reverse)
+{
+    tpSetRunDir(&emcmotInternal->coord_tp, reverse ? TC_DIR_REVERSE : TC_DIR_FORWARD);
+}
+static int command_home_idle(int joint) { return get_home_is_idle(joint); }
+static void command_cancel_home(int joint) { do_cancel_homing(joint); }
+
+static void command_run(cmd_code_t code)
+{
+    static const RustRunOps ops = {
+        .pause = command_pause,
+        .resume = command_resume,
+        .set_direction = command_set_direction,
+        .abort_trajectory = command_abort_trajectory,
+        .abort_axis_jogs = command_abort_axis_jogs,
+        .home_idle = command_home_idle,
+        .cancel_home = command_cancel_home,
+    };
+    const RustRunState state = {
+        .flags = &emcmotStatus->motionFlag,
+        .paused = &emcmotStatus->paused,
+        .stepping = &emcmotStatus->stepping,
+        .id = &emcmotStatus->id,
+        .step_id = &emcmotInternal->idForStep,
+        .joints = joints,
+        .joint_count = ALL_JOINTS,
+        .joint_width = sizeof(emcmot_joint_t),
+        .joint_flags = offsetof(emcmot_joint_t, flag),
+        .free_planner = offsetof(emcmot_joint_t, free_tp),
+    };
+    if (motion_run_command(&state, code, &ops) != 0) {
+        reportError(_("MOTION: can't STEP while already executing"));
+    }
+}
+#endif
+
+static int dispatch_motion_command(void *arg, long servo_period)
 {
     int joint_num, spindle_num;
     int n,s0,s1;
@@ -394,18 +504,7 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
     int abort = 0;
     char* emsg = "";
 
-    if (emcmotCommand->commandNum != emcmotStatus->commandNumEcho) {
-	/* increment head count-- we'll be modifying emcmotStatus */
-	emcmotStatus->head++;
-	emcmotInternal->head++;
-
-	/* got a new command-- echo command and number... */
-	emcmotStatus->commandEcho = emcmotCommand->command;
-	emcmotStatus->commandNumEcho = emcmotCommand->commandNum;
-
-	/* clear status value by default */
-	emcmotStatus->commandStatus = EMCMOT_COMMAND_OK;
-
+    {
 	/* ...and process command */
 
         joint = 0;
@@ -439,14 +538,14 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
                rtapi_print_msg(RTAPI_MSG_ERR,
                     "Joint jog requested for undefined joint number=%d (min=0,max=%d)",
                     joint_num,ALL_JOINTS-1);
-               return;
+               return 0;
            }
            if (GET_MOTION_TELEOP_FLAG()) {
                 if ( (emcmotCommand->axis >= 0) && (axis_get_locking_joint(emcmotCommand->axis) >= 0) ) {
                     rtapi_print_msg(RTAPI_MSG_ERR,
                     "Cannot jog a locking indexer AXIS_%c,joint_num=%d\n",
                     "XYZABCUVW"[emcmotCommand->axis], axis_get_locking_joint(emcmotCommand->axis));
-                    return;
+                    return 0;
                 }
            }
         }
@@ -463,7 +562,7 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
                break;
           default: break;
           }
-          return;
+          return 0;
         }
 
         if (joint_num >= 0 && joint_num < ALL_JOINTS) {
@@ -486,11 +585,14 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
                       "Cannot jog joint %d because home_sequence is synchronized (%d)\n"
                       ,joint_num,get_home_sequence(joint_num));
                   }
-                  return;
+                  return 0;
             }
         }
 	switch (emcmotCommand->command) {
 	case EMCMOT_ABORT:
+#ifdef MOTMOD_RUST_JOINTS
+            command_run(emcmotCommand->command);
+#else
 	    /* abort motion */
 	    /* can happen at any time */
 	    /* this command attempts to stop all machine motion. it looks at
@@ -528,6 +630,7 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
 		SET_JOINT_FAULT_FLAG(joint, 0);
 	    }
 	    emcmotStatus->paused = 0;
+#endif
 	    break;
 
 	case EMCMOT_JOG_ABORT:
@@ -554,6 +657,9 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
 	    break;
 
 	case EMCMOT_FREE:
+#ifdef MOTMOD_RUST_JOINTS
+            command_request_mode(emcmotCommand->command);
+#else
             axis_jog_abort_all(0);
 	    /* change the mode to free mode motion (joint mode) */
 	    /* can be done at any time */
@@ -564,9 +670,13 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
 	    rtapi_print_msg(RTAPI_MSG_DBG, "FREE");
 	    emcmotInternal->coordinating = 0;
 	    emcmotInternal->teleoperating = 0;
+#endif
 	    break;
 
 	case EMCMOT_COORD:
+#ifdef MOTMOD_RUST_JOINTS
+            command_request_mode(emcmotCommand->command);
+#else
 	    /* change the mode to coordinated axis motion */
 	    /* can be done at any time */
 	    /* this code doesn't actually make the transition, it merely
@@ -586,6 +696,7 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
 		    break;
 		}
 	    }
+#endif
 	    break;
 
 	case EMCMOT_TELEOP:
@@ -976,7 +1087,7 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
                    joint = &joints[joint_num];
                    if (joint != 0) { joint->free_tp.enable = 0; }
                 }
-                return;
+                return 0;
             }
             break;
 
@@ -1167,37 +1278,56 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
 	    break;
 
 	case EMCMOT_PAUSE:
+#ifdef MOTMOD_RUST_JOINTS
+            command_run(emcmotCommand->command);
+#else
 	    /* pause the motion */
 	    /* can happen at any time */
 	    rtapi_print_msg(RTAPI_MSG_DBG, "PAUSE");
 	    tpPause(&emcmotInternal->coord_tp);
 	    emcmotStatus->paused = 1;
+#endif
 	    break;
 
 	case EMCMOT_REVERSE:
+#ifdef MOTMOD_RUST_JOINTS
+            command_run(emcmotCommand->command);
+#else
 	    /* run motion in reverse*/
 	    /* only allowed during a pause */
 	    rtapi_print_msg(RTAPI_MSG_DBG, "REVERSE");
 	    tpSetRunDir(&emcmotInternal->coord_tp, TC_DIR_REVERSE);
+#endif
 	    break;
 
 	case EMCMOT_FORWARD:
+#ifdef MOTMOD_RUST_JOINTS
+            command_run(emcmotCommand->command);
+#else
 	    /* run motion in reverse*/
 	    /* only allowed during a pause */
 	    rtapi_print_msg(RTAPI_MSG_DBG, "FORWARD");
 	    tpSetRunDir(&emcmotInternal->coord_tp, TC_DIR_FORWARD);
+#endif
 	    break;
 
 	case EMCMOT_RESUME:
+#ifdef MOTMOD_RUST_JOINTS
+            command_run(emcmotCommand->command);
+#else
 	    /* resume paused motion */
 	    /* can happen at any time */
 	    rtapi_print_msg(RTAPI_MSG_DBG, "RESUME");
 	    emcmotStatus->stepping = 0;
 	    tpResume(&emcmotInternal->coord_tp);
 	    emcmotStatus->paused = 0;
+#endif
 	    break;
 
 	case EMCMOT_STEP:
+#ifdef MOTMOD_RUST_JOINTS
+            command_run(emcmotCommand->command);
+#else
 	    /* resume paused motion until id changes */
 	    /* can happen at any time */
             rtapi_print_msg(RTAPI_MSG_DBG, "STEP");
@@ -1209,6 +1339,7 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
             } else {
 		reportError(_("MOTION: can't STEP while already executing"));
 	    }
+#endif
 	    break;
 
 	case EMCMOT_FEED_SCALE:
@@ -1290,6 +1421,9 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
 	    break;
 
 	case EMCMOT_DISABLE:
+#ifdef MOTMOD_RUST_JOINTS
+            command_request_mode(emcmotCommand->command);
+#else
 	    /* go into disable */
 	    /* can happen at any time */
 	    /* reset the emcmotInternal->enabling flag to defer disable until
@@ -1300,9 +1434,13 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
 		emcmotInternal->teleoperating = 0;
 		emcmotInternal->coordinating = 0;
 	    }
+#endif
 	    break;
 
 	case EMCMOT_ENABLE:
+#ifdef MOTMOD_RUST_JOINTS
+            command_request_mode(emcmotCommand->command);
+#else
 	    /* come out of disable */
 	    /* can happen at any time */
 	    /* set the emcmotInternal->enabling flag to defer enable until
@@ -1317,6 +1455,7 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
 		    emcmotInternal->coordinating = 0;
 		}
 	    }
+#endif
 	    break;
 
 	case EMCMOT_JOINT_ACTIVATE:
@@ -1374,12 +1513,12 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
 	    if (emcmotStatus->motion_state != EMCMOT_MOTION_FREE) {
 		/* can't home unless in free mode */
 		reportError(_("must be in joint mode to home"));
-		return;
+		return 0;
 	    }
 	    if (*(emcmot_hal_data->homing_inhibit)) {
 	        reportError(_("Homing denied by motion.homing-inhibit joint=%d\n"),
 	                   joint_num);
-                return;
+                return 0;
 	    }
 
 	    if (!GET_MOTION_ENABLE_FLAG()) {
@@ -1398,7 +1537,7 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
             if (   (emcmotStatus->motion_state != EMCMOT_MOTION_FREE)
                 && (emcmotStatus->motion_state != EMCMOT_MOTION_DISABLED)) {
                 reportError(_("must be in joint mode or disabled to unhome"));
-                return;
+                return 0;
             }
 
             //Negative joint_num specifies unhome_method (-1,-2)
@@ -1513,8 +1652,9 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
                                     emcmotStatus->enables_new,
                                     emcmotCommand->scale,
                                     emcmotCommand->tag);
+        // The rigid tap itself consumes the pending spindle at-speed wait.
+        emcmotStatus->atspeed_next_feed = 0;
         if (res_addtap < 0) {
-            emcmotStatus->atspeed_next_feed = 0; /* rigid tap always waits for spindle to be at-speed */
             reportError(_("can't add rigid tap move at line %d, error code %d"),
                     emcmotCommand->id, res_addtap);
 		tpAbort(&emcmotInternal->coord_tp);
@@ -1914,15 +2054,49 @@ void emcmotCommandHandler_locked(void *arg, long servo_period)
 		emcmotStatus->commandStatus);
 	}
 	rtapi_print_msg(RTAPI_MSG_DBG, "\n");
+    }
+    return 1;
+}
+
+void emcmotCommandHandler_locked(void *arg, long servo_period)
+{
+#ifdef MOTMOD_RUST_JOINTS
+    const RustCommandState state = {
+        .status_head = &emcmotStatus->head,
+        .status_tail = &emcmotStatus->tail,
+        .config_head = &emcmotConfig->head,
+        .config_tail = &emcmotConfig->tail,
+        .internal_head = &emcmotInternal->head,
+        .internal_tail = &emcmotInternal->tail,
+        .echo = &emcmotStatus->commandEcho,
+        .sequence = &emcmotStatus->commandNumEcho,
+        .status = &emcmotStatus->commandStatus,
+    };
+    motion_command_cycle(&state, emcmotCommand->command, emcmotCommand->commandNum,
+            arg, servo_period, dispatch_motion_command);
+#else
+    if (emcmotCommand->commandNum != emcmotStatus->commandNumEcho) {
+	/* increment head count-- we'll be modifying emcmotStatus */
+	emcmotStatus->head++;
+	emcmotInternal->head++;
+
+	/* got a new command-- echo command and number... */
+	emcmotStatus->commandEcho = emcmotCommand->command;
+	emcmotStatus->commandNumEcho = emcmotCommand->commandNum;
+
+	/* clear status value by default */
+	emcmotStatus->commandStatus = EMCMOT_COMMAND_OK;
+
+        if (!dispatch_motion_command(arg, servo_period)) {
+            return;
+        }
 	/* synch tail count */
 	emcmotStatus->tail = emcmotStatus->head;
 	emcmotConfig->tail = emcmotConfig->head;
 	emcmotInternal->tail = emcmotInternal->head;
 
     }
-    /* end of: if-new-command */
-
-    return;
+#endif
 }
 
 

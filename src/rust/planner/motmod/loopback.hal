@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Private SIM only. 1397312883 = 0x53494d73, distinct from the stock motion key.
+loadrt trivkins coordinates=XYZ
+loadrt tpmod
+loadrt homemod
+loadrt motmod num_joints=3 servo_period_nsec=1000000 key=1397312883
+net sim-x joint.0.motor-pos-cmd => joint.0.motor-pos-fb
+net sim-y joint.1.motor-pos-cmd => joint.1.motor-pos-fb
+net sim-z joint.2.motor-pos-cmd => joint.2.motor-pos-fb
+addf motion-command-handler servo-thread
+addf motion-controller servo-thread
+start

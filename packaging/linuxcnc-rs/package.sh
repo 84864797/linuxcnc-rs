@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+. ./src/rust/toolchain.sh
 export PYTHON=/usr/bin/python3
 p=/opt/linuxcnc-rs
 dest=$(mktemp -d)
@@ -36,6 +37,7 @@ cp -a configs "$private/share/doc/linuxcnc/examples/sample-configs"
 install -m644 debian/copyright "$private/share/doc/linuxcnc/copyright"
 test -x "$private/bin/linuxcnc"
 test -x "$private/bin/rtapi_app"
+test -n "$(find "$private/lib" -name tpmod_rust.so -print -quit)"
 test -f "$private/lib/python/rs274/libpathview_cache.so"
 grep -q LINUXCNC_PATHVIEW "$private/lib/python/rs274/glcanon.py"
 test -n "$(find "$private/lib" -name trivkins.so -print -quit)"

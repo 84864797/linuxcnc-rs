@@ -3,14 +3,14 @@
 //! Geometry is supplied in the same local basis as the C planner.
 extern "C" {
     fn sqrt(x: f64) -> f64;
-    fn sin(x: f64) -> f64;
-    fn cos(x: f64) -> f64;
-    fn acos(x: f64) -> f64;
+    pub(crate) fn sin(x: f64) -> f64;
+    pub(crate) fn cos(x: f64) -> f64;
+    pub(crate) fn acos(x: f64) -> f64;
 }
 pub mod trim;
 pub mod junction;
 type Point = [f64; 3];
-fn root(x: f64) -> f64 {
+pub(crate) fn root(x: f64) -> f64 {
     if x > 0. {
         unsafe { sqrt(x) }
     } else {
@@ -20,26 +20,26 @@ fn root(x: f64) -> f64 {
 fn sq(x: f64) -> f64 {
     x * x
 }
-fn norm2(p: Point) -> f64 {
+pub(crate) fn norm2(p: Point) -> f64 {
     sq(p[0]) + sq(p[1]) + sq(p[2])
 }
-fn scale(p: Point, k: f64) -> Point {
+pub(crate) fn scale(p: Point, k: f64) -> Point {
     [p[0] * k, p[1] * k, p[2] * k]
 }
-fn add(p: Point, q: Point) -> Point {
+pub(crate) fn add(p: Point, q: Point) -> Point {
     [p[0] + q[0], p[1] + q[1], p[2] + q[2]]
 }
-fn sub(p: Point, q: Point) -> Point {
+pub(crate) fn sub(p: Point, q: Point) -> Point {
     [p[0] - q[0], p[1] - q[1], p[2] - q[2]]
 }
-fn cross(a: Point, b: Point) -> Point {
+pub(crate) fn cross(a: Point, b: Point) -> Point {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ]
 }
-fn dot(a: Point, b: Point) -> f64 {
+pub(crate) fn dot(a: Point, b: Point) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
@@ -100,6 +100,69 @@ pub struct Fit {
     pub inward: i32,
 }
 impl Circle {
+    pub(crate) fn tangent_at_end(&self, end: bool) -> Option<Point> {
+        let angle = if end { self.angle } else { 0. };
+        let radial = sub(self.at_angle(angle)?, self.center);
+        let tangential = cross(self.normal, radial);
+        let axial = scale(self.helix, 1. / self.angle);
+        let radial = scale(unit(radial)?, self.spiral / self.angle);
+        unit(add(add(tangential, axial), radial))
+    }
+
+    pub(crate) fn between(
+        start: Point, end: Point, center: Point, normal: Point, turn: i32,
+    ) -> Option<Self> {
+        fn plane(p: Point, n: Point) -> Point {
+            sub(p, scale(n, dot(p, n) / norm2(n)))
+        }
+        let axis = unit(normal)?;
+        let center = add(scale(normal, dot(sub(start, center), normal) / norm2(normal)), center);
+        let tangent = sub(start, center);
+        let radius = root(norm2(tangent));
+        if radius == 0. {
+            return None;
+        }
+        let (axis, extra_turns) = if turn < 0 { (scale(axis, -1.), -1 - turn) } else { (axis, turn) };
+        let normal_end = sub(end, center);
+        let mut radial_end = plane(normal_end, axis);
+        let spiral = root(norm2(radial_end)) - radius;
+        let helix = sub(normal_end, radial_end);
+        radial_end = scale(unit(radial_end).unwrap_or(radial_end), radius);
+        if root(norm2(radial_end)) == 0. {
+            radial_end = add(radial_end, scale(axis, f64::EPSILON));
+        }
+        let cosine = dot(tangent, radial_end) / (radius * radius);
+        let mut angle = unsafe { acos(cosine.clamp(-1., 1.)) };
+        if dot(cross(tangent, radial_end), axis) < 0. {
+            angle = core::f64::consts::TAU - angle;
+        }
+        if root(norm2(sub(plane(start, normal), plane(end, normal)))) < 1e-8 {
+            angle = core::f64::consts::TAU;
+        }
+        angle += extra_turns as f64 * 2. * core::f64::consts::PI;
+        if angle == 0. {
+            angle = 5e-7;
+        }
+        Some(Self {
+            center, normal: axis, tangent, perpendicular: cross(axis, tangent), helix,
+            radius, angle, spiral,
+        })
+    }
+
+    pub(crate) fn velocity_limits(&self, velocity: f64, acceleration: f64) -> (f64, f64) {
+        let dr2 = sq(self.spiral / self.angle);
+        let inner = dr2 + sq(self.radius);
+        let spiral_radius = root(inner * inner * inner) / (inner + dr2);
+        let effective_radius = norm2(self.helix) / spiral_radius + spiral_radius;
+        let normal_cutoff = root(1. - sq(0.5)) * acceleration;
+        let normal = sq(velocity) / effective_radius.max(f64::EPSILON);
+        if normal > normal_cutoff {
+            (root(normal_cutoff * effective_radius), 0.5)
+        } else {
+            (velocity, root(1. - sq(normal / acceleration)))
+        }
+    }
+
     pub fn fit(&self) -> Option<Fit> {
         if !(self.angle > 0. && self.radius > 0.) {
             return None;
@@ -146,15 +209,26 @@ impl Circle {
             None
         }
     }
-    pub fn point(&self, fit: &Fit, progress: f64) -> Option<Point> {
-        let length = root(sq(fit.length) + norm2(self.helix));
+    fn angle_at_progress(&self, fit: &Fit, progress: f64) -> Option<f64> {
+        let length = self.target_length(fit);
         if length == 0. || self.angle == 0. {
             return None;
         }
-        let angle = self.parameter(fit, progress / length)?;
-        self.at_angle(angle)
+        self.parameter(fit, progress / length)
     }
-    fn at_angle(&self, angle: f64) -> Option<Point> {
+
+    fn target_length(&self, fit: &Fit) -> f64 {
+        root(sq(fit.length) + norm2(self.helix))
+    }
+
+    pub fn point(&self, fit: &Fit, progress: f64) -> Option<Point> {
+        self.at_angle(self.angle_at_progress(fit, progress)?)
+    }
+
+    pub(crate) fn at_angle(&self, angle: f64) -> Option<Point> {
+        if self.angle == 0. {
+            return None;
+        }
         let radius = add(
             scale(self.tangent, unsafe { cos(angle) }),
             scale(self.perpendicular, unsafe { sin(angle) }),
@@ -351,6 +425,13 @@ pub unsafe extern "C" fn findSpiralArcLengthFit(c: *const Circle, out: *mut Fit)
         None => -1,
     }
 }
+
+/// # Safety
+/// The circle and fit must be initialized.
+#[no_mangle]
+pub unsafe extern "C" fn planner_circle_length(circle: &Circle, fit: &Fit) -> f64 {
+    circle.target_length(fit)
+}
 /// # Safety
 /// Caller supplies a valid PmCircle, fit and writable, disjoint XYZ output.
 #[no_mangle]
@@ -368,6 +449,41 @@ pub unsafe extern "C" fn planner_circle(
         None => -1,
     }
 }
+/// # Safety
+/// The circle and fit must be initialized and disjoint from the result.
+#[no_mangle]
+pub unsafe extern "C" fn planner_circle_angle(
+    circle: &Circle,
+    fit: &Fit,
+    progress: f64,
+    out: *mut f64,
+) -> i32 {
+    match circle.angle_at_progress(fit, progress) {
+        Some(angle) => {
+            out.write(angle);
+            0
+        }
+        None => -1,
+    }
+}
+
+/// # Safety
+/// The circle must be initialized and disjoint from the writable position.
+#[no_mangle]
+pub unsafe extern "C" fn planner_circle_point(
+    circle: &Circle,
+    angle: f64,
+    out: *mut Point,
+) -> i32 {
+    match circle.at_angle(angle) {
+        Some(point) => {
+            out.write(point);
+            0
+        }
+        None => -1,
+    }
+}
+
 /// # Safety
 /// Caller supplies an initialized PmCartLine and writable XYZ output.
 #[no_mangle]
@@ -388,7 +504,7 @@ pub unsafe extern "C" fn arcPoint(a: *const Arc, d: f64, out: *mut Point) -> i32
     }
 }
 
-fn unit(p: Point) -> Option<Point> {
+pub(crate) fn unit(p: Point) -> Option<Point> {
     let n = root(norm2(p));
     if n > 0. {
         Some(p.map(|x| x / n))
@@ -434,23 +550,58 @@ pub(crate) unsafe fn accel_vector(
 }
 
 #[repr(C)]
-struct Line9 {
-    xyz: Line,
-    abc: Line,
-    uvw: Line,
+pub(crate) struct Line9 {
+    pub(crate) xyz: Line,
+    pub(crate) abc: Line,
+    pub(crate) uvw: Line,
+}
+impl Line9 {
+    pub(crate) fn has_aux_motion(&self) -> bool {
+        self.abc.zero == 0 || self.uvw.zero == 0
+    }
+
+    pub(crate) fn between(start: [Point; 3], end: [Point; 3]) -> Self {
+        Self {
+            xyz: Line::between(start[0], end[0]),
+            abc: Line::between(start[1], end[1]),
+            uvw: Line::between(start[2], end[2]),
+        }
+    }
+    pub(crate) fn length(&self) -> f64 {
+        [&self.xyz, &self.uvw, &self.abc].into_iter()
+            .find(|axis| axis.zero == 0).map_or(0., |axis| axis.length)
+    }
 }
 #[repr(C)]
-struct Circle9 {
-    xyz: Circle,
-    abc: Line,
-    uvw: Line,
-    fit: Fit,
+pub(crate) struct Circle9 {
+    pub(crate) xyz: Circle,
+    pub(crate) abc: Line,
+    pub(crate) uvw: Line,
+    pub(crate) fit: Fit,
+}
+impl Circle9 {
+    pub(crate) fn has_aux_motion(&self) -> bool {
+        self.abc.zero == 0 || self.uvw.zero == 0
+    }
+
+    pub(crate) fn between(start: [Point; 3], end: [Point; 3], center: Point, normal: Point, turn: i32) -> Option<Self> {
+        let xyz = Circle::between(start[0], end[0], center, normal, turn)?;
+        Some(Self {
+            xyz,
+            abc: Line::between(start[1], end[1]),
+            uvw: Line::between(start[2], end[2]),
+            fit: xyz.fit()?,
+        })
+    }
+    pub(crate) fn length(&self) -> f64 {
+        self.xyz.target_length(&self.fit)
+    }
 }
 #[repr(C)]
-struct Arc9 {
-    xyz: Arc,
-    abc: Point,
-    uvw: Point,
+pub(crate) struct Arc9 {
+    pub(crate) xyz: Arc,
+    pub(crate) abc: Point,
+    pub(crate) uvw: Point,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -463,6 +614,23 @@ pub struct Tap {
     pub scale: f64,
     pub spindle_revs: f64,
     pub state: i32,
+    pub(crate) previous_spindle_pos: f64,
+}
+
+impl Tap {
+    pub(crate) fn between(start: [Point; 3], end: [Point; 3], scale: f64) -> Self {
+        let xyz = Line::between(start[0], end[0]);
+        Self {
+            xyz, abc: start[1], uvw: start[2], reversal: xyz.length, scale,
+            ..Self::default()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn planner_tap_layout(size: usize, previous_offset: usize) -> i32 {
+    (size == core::mem::size_of::<Tap>()
+        && previous_offset == core::mem::offset_of!(Tap, previous_spindle_pos)) as i32
 }
 
 /// Interpolate a segment at the current distance, start or endpoint.

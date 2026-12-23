@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Offline tpRunCycle state machine. The adapter owns queue storage and IO sinks.
 use crate::geometry::{accel_vector, planner_pose, Tap};
+use crate::io::Io;
 use crate::path::{tick, Feed, Segment};
 use crate::spindle::Spindle;
 use core::ffi::c_void;
@@ -10,6 +11,54 @@ const WAIT: i32 = 4;
 const STOPPED: i32 = 3;
 const REVERSE_EMPTY: i32 = 6;
 const RESET: i32 = 2;
+
+pub(crate) const INDEX_SEEN: i32 = 1;
+
+/// Poll the waits for the queue head. Report an acknowledged index separately
+/// so the caller can initialize the spindle tracking state.
+///
+/// # Safety
+/// Both references are distinct, initialized wait IDs owned by the planner.
+#[no_mangle]
+pub unsafe extern "C" fn planner_poll_spindle(
+    waiting_speed: &mut i32,
+    waiting_index: &mut i32,
+    id: i32,
+    ready: i32,
+    index_enabled: i32,
+) -> i32 {
+    // A queue edit can invalidate the motion ID being waited on.
+    if *waiting_speed != id {
+        *waiting_speed = INVALID;
+    }
+    if *waiting_index != id {
+        *waiting_index = INVALID;
+    }
+    if *waiting_speed != INVALID {
+        if ready == 0 {
+            return WAIT;
+        }
+        *waiting_speed = INVALID;
+    }
+    if *waiting_index != INVALID {
+        if index_enabled != 0 {
+            return WAIT;
+        }
+        *waiting_index = INVALID;
+        return INDEX_SEEN;
+    }
+    0
+}
+
+/// An abort can discard the queue while waiting on the spindle or after
+/// both the current and blending segments have stopped.
+#[no_mangle]
+pub extern "C" fn planner_abort_ready(
+    waiting_index: i32, waiting_speed: i32, current_speed: f64, next_speed: f64,
+) -> i32 {
+    (waiting_index != INVALID || waiting_speed != INVALID ||
+        (current_speed == 0. && next_speed == 0.)) as i32
+}
 
 #[no_mangle]
 pub extern "C" fn planner_set_direction(
@@ -52,14 +101,6 @@ pub extern "C" fn planner_check_layout(
     }
 }
 
-#[repr(C)]
-struct Io {
-    pending: i8,
-    digital_mask: u64,
-    analog_mask: u64,
-    digital: [i8; 64],
-    analog: [f64; 64],
-}
 #[repr(C)]
 pub struct Meta {
     id: i32,
@@ -111,31 +152,23 @@ impl Runtime {
         self.feed.pausing = 0;
     }
     fn activate(&mut self, s: &mut Segment, m: &mut Meta) -> i32 {
-        // A queue edit can invalidate the motion ID being waited on.
-        if self.waiting_speed != m.id {
-            self.waiting_speed = INVALID;
-        }
-        if self.waiting_index != m.id {
-            self.waiting_index = INVALID;
-        }
         let ready = self
             .at_speed
             .get(..self.spindle_count as usize)
             .map_or(false, |speeds| speeds.iter().all(|&v| v != 0));
-        if self.waiting_speed != INVALID {
-            if !ready {
-                return WAIT;
+        let wait = unsafe {
+            planner_poll_spindle(&mut self.waiting_speed, &mut self.waiting_index,
+                m.id, ready as i32, self.index_enable)
+        };
+        match wait {
+            WAIT => return WAIT,
+            INDEX_SEEN => {
+                self.synced = 1;
+                self.spindle.sync_accel = 1;
+                self.spindle.revs = 0.;
+                self.tag_changed = 1;
             }
-            self.waiting_speed = INVALID;
-        }
-        if self.waiting_index != INVALID {
-            if self.index_enable != 0 {
-                return WAIT;
-            }
-            self.synced = 1;
-            self.waiting_index = INVALID;
-            self.spindle.sync_accel = 1;
-            self.spindle.revs = 0.;
+            _ => {}
         }
         if m.active != 0 {
             return 0;
@@ -184,57 +217,21 @@ impl Runtime {
     }
 }
 
-impl Io {
-    fn emit(
-        &mut self,
-        digital_count: i32,
-        analog_count: i32,
-        mut digital: impl FnMut(i32, i32),
-        mut analog: impl FnMut(i32, f64),
-    ) {
-        if self.pending == 0 {
-            return;
-        }
-        // Use the full 64-bit mask even for channels above 31.
-        for (i, &v) in self
-            .digital
-            .iter()
-            .enumerate()
-            .take(digital_count.max(0) as usize)
-        {
-            if self.digital_mask & (1u64 << i) != 0 && v != 0 {
-                digital(i as i32, (v > 0) as i32);
-            }
-        }
-        for (i, &v) in self
-            .analog
-            .iter()
-            .enumerate()
-            .take(analog_count.max(0) as usize)
-        {
-            if self.analog_mask & (1u64 << i) != 0 {
-                analog(i as i32, v);
-            }
-        }
-        self.pending = 0;
-    }
-}
-
 impl Runtime {
     fn complete(&mut self, s: &mut Segment, m: &mut Meta) {
         if self.waiting_speed == m.id {
             return;
-        }
-        if s.sync != 0 {
-            self.spindle.offset += s.c.length / self.spindle.pitch;
-        } else {
-            self.spindle.offset = 0.;
         }
         if m.indexer != -1 {
             self.unlock_request = 0;
             if self.unlocked != 0 {
                 return;
             }
+        }
+        if s.sync != 0 {
+            self.spindle.offset += s.c.length / self.spindle.pitch;
+        } else {
+            self.spindle.offset = 0.;
         }
         m.active = 0;
         s.remove = 0;
@@ -301,9 +298,8 @@ pub unsafe extern "C" fn planner_cycle(
         None => return -2,
     };
     if r.feed.aborting != 0
-        && (r.waiting_index != INVALID
-            || r.waiting_speed != INVALID
-            || (s.c.velocity == 0. && tail.first().map_or(true, |t| t.c.velocity == 0.)))
+        && planner_abort_ready(r.waiting_index, r.waiting_speed, s.c.velocity,
+            tail.first().map_or(0., |next| next.c.velocity)) != 0
     {
         r.reset();
         r.waiting_index = INVALID;
@@ -339,6 +335,9 @@ pub unsafe extern "C" fn planner_cycle(
         }
     }
     let split = s.splitting != 0;
+    // tick() prepares the following cycle and can overwrite the next period.
+    let first_has_majority =
+        s.c.termination == 3 && s.c.period > r.spindle.period - s.c.period;
     let skip = s.remove != 0;
     let mut before = [[[0.; 3]; 3]; 2];
     for ((seg, data), out) in path.iter().zip(info.iter()).zip(before.iter_mut()) {
@@ -378,7 +377,7 @@ pub unsafe extern "C" fn planner_cycle(
     if !skip && (!split || n > 1) {
         let next = path.get(1);
         let use_next = match next {
-            Some(t) if split => cur.c.termination != 3 || cur.c.period <= t.c.period,
+            Some(_) if split => !first_has_majority,
             Some(t) if blend => cur.c.velocity <= t.c.velocity,
             _ => false,
         };

@@ -27,6 +27,12 @@
 //Debug output
 #include "tp_debug.h"
 
+#ifdef TPMOD_RUST_PROFILE
+extern int planner_pose(int kind, int which, double progress, double target,
+        const void *geometry, EmcPose *out);
+extern double planner_circle_length(const PmCircle *, const SpiralArcLengthFit *);
+#endif
+
 
 double tcGetMaxTargetVel(TC_STRUCT const * const tc,
         double max_scale)
@@ -370,6 +376,14 @@ int tcGetEndpoint(TC_STRUCT const * const tc, EmcPose * const out) {
 
 int tcGetPosReal(TC_STRUCT const * const tc, int of_point, EmcPose * const pos)
 {
+#ifdef TPMOD_RUST_PROFILE
+    if (planner_pose(tc->motion_type, of_point, tc->progress, tc->target,
+                &tc->coords, pos) == TP_ERR_OK) {
+        pmErrno = PM_OK;
+        return TP_ERR_OK;
+    }
+    // Keep the C diagnostic and return code when a geometry calculation fails.
+#endif
     PmCartesian xyz;
     PmCartesian abc;
     PmCartesian uvw;
@@ -435,6 +449,8 @@ int tcGetPosReal(TC_STRUCT const * const tc, int of_point, EmcPose * const pos)
             abc = tc->coords.arc.abc;
             uvw = tc->coords.arc.uvw;
             break;
+        default:
+            return TP_ERR_FAIL;
     }
 
     if (res_fit == TP_ERR_OK) {
@@ -737,7 +753,13 @@ int pmCircle9Init(PmCircle9 * const circ9,
 
 double pmCircle9Target(PmCircle9 const * const circ9)
 {
-
+#ifdef TPMOD_RUST_PROFILE
+    double length = planner_circle_length(&circ9->xyz, &circ9->fit);
+    if (length > 0.) {
+        pmErrno = PM_OK;
+        return length;
+    }
+#endif
     double h2;
     pmCartMagSq(&circ9->xyz.rHelix, &h2);
     double helical_length = pmSqrt(pmSq(circ9->fit.total_planar_length) + h2);

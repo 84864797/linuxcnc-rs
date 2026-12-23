@@ -21,6 +21,7 @@
 #include "spherical_arc.h"
 #include "blendmath.h"
 #include "axis.h"
+#include <stddef.h>
 //KLUDGE Don't include all of emc.hh here, just hand-copy the TERM COND
 //definitions until we can break the emc constants out into a separate file.
 //#include "emc.hh"
@@ -38,6 +39,36 @@
  */
 
 #include "tp_debug.h"
+
+#ifdef TPMOD_RUST_PROFILE
+_Static_assert(EMCMOT_MAX_DIO == 64 && EMCMOT_MAX_AIO == 64, "Rust syncdio_t layout");
+typedef struct PlannerControlFields PlannerControlFields;
+static const PlannerControlFields rust_control;
+extern int planner_clear_live(TP_STRUCT *, TC_QUEUE_STRUCT *, emcmot_status_t *,
+        const PlannerControlFields *);
+extern int planner_init_live(TP_STRUCT *, TC_QUEUE_STRUCT *, emcmot_status_t *,
+        const PmCartesian *, const PmCartesian *, const PlannerControlFields *);
+extern int planner_pause_live(TP_STRUCT *, int, const PlannerControlFields *);
+extern int planner_abort_live(TP_STRUCT *, const PlannerControlFields *);
+extern int planner_set_direction_live(TP_STRUCT *, const emcmot_status_t *, int,
+        const PlannerControlFields *);
+extern int planner_set_termination_live(TP_STRUCT *, int, double, const PlannerControlFields *);
+extern int planner_set_spindle_sync_live(TP_STRUCT *, int, double, int, const PlannerControlFields *);
+extern void planner_io_clear(syncdio_t *);
+extern int planner_io_set_digital(syncdio_t *, int, unsigned char);
+extern int planner_io_set_analog(syncdio_t *, int, double);
+extern void planner_io_emit(syncdio_t *, int, int, void (*)(int, char), void (*)(int, double));
+extern int planner_tap_layout(size_t, size_t);
+typedef struct {
+    EmcPose end;
+    PmCartesian center, normal;
+    double velocity, maximum_velocity, acceleration, reversal_scale;
+    int kind, canon, turns, indexer, at_speed;
+    unsigned char enables;
+} PlannerMoveRequest;
+static int tpEnqueueRust(TP_STRUCT *, TC_STRUCT *, const PlannerMoveRequest *);
+#endif
+
 
 // FIXME: turn off this feature, which causes blends between rapids to
 // use the feed override instead of the rapid override
@@ -94,6 +125,7 @@ void tpMotData(emcmot_status_t *pstatus
 //=========================================================
 
 /** static function primitives (ugly but less of a pain than moving code around)*/
+#ifndef TPMOD_RUST_PROFILE
 STATIC int tpComputeBlendVelocity(
         TC_STRUCT const *tc,
         TC_STRUCT const *nexttc,
@@ -114,10 +146,12 @@ STATIC int tpUpdateCycle(TP_STRUCT * const tp,
         TC_STRUCT * const tc, TC_STRUCT const * const nexttc);
 
 STATIC int tpRunOptimization(TP_STRUCT * const tp);
-
 STATIC inline int tpAddSegmentToQueue(TP_STRUCT * const tp, TC_STRUCT * const tc, int inc_id);
+#endif
 
+#if !defined(TPMOD_RUST_PROFILE) || defined(TC_DEBUG)
 STATIC inline double tpGetMaxTargetVel(TP_STRUCT const * const tp, TC_STRUCT const * const tc);
+#endif
 
 /**
  * @section tpcheck Internal state check functions.
@@ -125,6 +159,7 @@ STATIC inline double tpGetMaxTargetVel(TP_STRUCT const * const tp, TC_STRUCT con
  * Hopefully this makes changes easier to track as much of the churn will be on small functions.
  */
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Returns true if there is motion along ABC or UVW axes, false otherwise.
  */
@@ -154,6 +189,8 @@ STATIC int tcRotaryMotionCheck(TC_STRUCT const * const tc) {
 }
 
 
+#endif
+
 /**
  * @section tpgetset Internal Get/Set functions
  * @brief Calculation / status functions for commonly used values.
@@ -163,6 +200,7 @@ STATIC int tcRotaryMotionCheck(TC_STRUCT const * const tc) {
 
 
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Wrapper to bounds-check the tangent kink ratio from HAL.
  */
@@ -172,6 +210,8 @@ STATIC double tpGetTangentKinkRatio(void) {
 
     return fmax(fmin(emcmotConfig->arcBlendTangentKinkRatio,max_ratio),min_ratio);
 }
+
+#endif
 
 STATIC int tpGetMachineAccelBounds(PmCartesian  * const acc_bound) {
     if (!acc_bound) {
@@ -196,6 +236,7 @@ STATIC int tpGetMachineVelBounds(PmCartesian  * const vel_bound) {
     return TP_ERR_OK;
 }
 
+#ifndef TPMOD_RUST_PROFILE
 STATIC int tpGetMachineActiveLimit(double * const act_limit, PmCartesian const * const bounds) {
     if (!act_limit) {
         return TP_ERR_FAIL;
@@ -218,6 +259,9 @@ STATIC int tpGetMachineActiveLimit(double * const act_limit, PmCartesian const *
 }
 
 
+#endif
+
+#if !defined(TPMOD_RUST_PROFILE) || defined(TC_DEBUG)
 /**
  * Get a segment's feed scale based on the current planner state and emcmotStatus.
  * @note depends on emcmotStatus for system information.
@@ -334,9 +378,12 @@ STATIC inline double tpGetRealFinalVel(TP_STRUCT const * const tp,
 }
 
 
+#endif
+
 /**
  * Convert the 2-part spindle position and sign to a signed double.
  */
+#ifndef TPMOD_RUST_PROFILE
 STATIC inline double tpGetSignedSpindlePosition(spindle_status_t *status) {
 	int spindle_dir;
 	double spindle_pos;
@@ -347,6 +394,7 @@ STATIC inline double tpGetSignedSpindlePosition(spindle_status_t *status) {
     }
     return spindle_pos;
 }
+#endif
 
 /**
  * @section tpaccess tp class-like API
@@ -400,6 +448,12 @@ int tpCreate(TP_STRUCT * const tp, int _queueSize,int id)
     if (0 == tp) {
         return TP_ERR_FAIL;
     }
+#ifdef TPMOD_RUST_PROFILE
+    if (!planner_tap_layout(sizeof(PmRigidTap), offsetof(PmRigidTap, previous_spindlepos))) {
+        rtapi_print_msg(RTAPI_MSG_ERR, "Rust PmRigidTap layout does not match the C build\n");
+        return TP_ERR_FAIL;
+    }
+#endif
 
     if (_queueSize <= 0) {
         tp->queueSize = TP_DEFAULT_QUEUE_SIZE;
@@ -429,18 +483,11 @@ int tpCreate(TP_STRUCT * const tp, int _queueSize,int id)
  * = off
  */
 int tpClearDIOs(TP_STRUCT * const tp) {
-    //XXX: All IO's will be flushed on next synced aio/dio! Is it ok?
-    int i;
-    tp->syncdio.anychanged = 0;
-    tp->syncdio.dio_mask = 0;
-    tp->syncdio.aio_mask = 0;
-    for (i = 0; i < emcmotConfig->numDIO; i++) {
-        tp->syncdio.dios[i] = 0;
-    }
-    for (i = 0; i < emcmotConfig->numAIO; i++) {
-        tp->syncdio.aios[i] = 0;
-    }
-
+#ifdef TPMOD_RUST_PROFILE
+    planner_io_clear(&tp->syncdio);
+#else
+    tp->syncdio = (syncdio_t){0};
+#endif
     return TP_ERR_OK;
 }
 
@@ -455,6 +502,9 @@ int tpClearDIOs(TP_STRUCT * const tp) {
  */
 int tpClear(TP_STRUCT * const tp)
 {
+#ifdef TPMOD_RUST_PROFILE
+    return planner_clear_live(tp, &tp->queue, emcmotStatus, &rust_control);
+#else
     tcqInit(&tp->queue);
     tp->queueSize = 0;
     tp->goalPos = tp->currentPos;
@@ -480,6 +530,7 @@ int tpClear(TP_STRUCT * const tp)
     emcmotStatus->motionFlag |= EMCMOT_MOTION_INPOS_BIT;
 
     return tpClearDIOs(tp);
+#endif
 }
 
 /**
@@ -489,6 +540,16 @@ int tpClear(TP_STRUCT * const tp)
  */
 int tpInit(TP_STRUCT * const tp)
 {
+#ifdef TPMOD_RUST_PROFILE
+    if (!emcmotStatus) {
+        rtapi_print("!!!tpInit: NULL emcmotStatus, bye\n\n");
+        return TP_ERR_FAIL;
+    }
+    PmCartesian acceleration, velocity;
+    tpGetMachineAccelBounds(&acceleration);
+    tpGetMachineVelBounds(&velocity);
+    return planner_init_live(tp, &tp->queue, emcmotStatus, &acceleration, &velocity, &rust_control);
+#else
     tp->cycleTime = 0.0;
     //Velocity limits
     tp->vLimit = 0.0;
@@ -523,6 +584,7 @@ int tpInit(TP_STRUCT * const tp)
     tpGetMachineActiveLimit(&tp->vMax, &vel_bound);
 
     return tpClear(tp);
+#endif
 }
 
 /**
@@ -643,6 +705,9 @@ struct state_tag_t tpGetExecTag(TP_STRUCT * const tp)
  */
 int tpSetTermCond(TP_STRUCT * const tp, int cond, double tolerance)
 {
+#ifdef TPMOD_RUST_PROFILE
+    return planner_set_termination_live(tp, cond, tolerance, &rust_control);
+#else
     if (!tp) {
         return TP_ERR_FAIL;
     }
@@ -662,6 +727,7 @@ int tpSetTermCond(TP_STRUCT * const tp, int cond, double tolerance)
     }
 
     return TP_ERR_OK;
+#endif
 }
 
 /**
@@ -754,6 +820,7 @@ int tpErrorCheck(TP_STRUCT const * const tp) {
  * This is used to estimate blend velocity, though by itself is not enough
  * (since requested velocity and max velocity could be lower).
  */
+#ifndef TPMOD_RUST_PROFILE
 STATIC double tpCalculateTriangleVel(TC_STRUCT const *tc) {
     //Compute peak velocity for blend calculations
     double acc_scaled = tcGetTangentialMaxAccel(tc);
@@ -783,8 +850,10 @@ STATIC double tpCalculateOptimizationInitialVel(TP_STRUCT const * const tp, TC_S
     tp_debug_json_end();
     return fmin(triangle_vel, max_vel);
 }
+#endif
 
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Initialize a blend arc from its parent segments.
  * This copies and initializes properties from the previous and next segments to
@@ -821,9 +890,9 @@ STATIC int tpInitBlendArcFromPrev(TP_STRUCT const * const tp,
             ini_maxvel,
             acc);
 
-    // Skip syncdio setup since this blend extends the previous line
-    blend_tc->syncdio =		// enqueue the list of DIOs
-	prev_tc->syncdio;	// that need toggling
+    // A segment with pending synchronized I/O cannot be consumed.
+    // The original segment owns those writes even when we trim it.
+    blend_tc->syncdio = (syncdio_t){0};
 
     // find "helix" length for target
     double length;
@@ -878,6 +947,7 @@ static inline int find_max_element(double arr[], int sz)
     }
     return max_idx;
 }
+
 
 /**
  * Compare performance of blend arc and equivalent tangent speed.
@@ -1501,14 +1571,14 @@ STATIC tp_err_t tpCreateLineLineBlend(TP_STRUCT * const tp, TC_STRUCT * const pr
  * segment to the queue and updates the end point of the trajectory planner.
  */
 STATIC inline int tpAddSegmentToQueue(TP_STRUCT * const tp, TC_STRUCT * const tc, int inc_id) {
-
     tc->id = tp->nextId;
     if (tcqPut(&tp->queue, tc) == -1) {
         rtapi_print_msg(RTAPI_MSG_ERR, "tcqPut failed.\n");
         return TP_ERR_FAIL;
     }
     if (inc_id) {
-        tp->nextId++;
+        tp->nextId = tp->nextId == INT_MAX ? INT_MIN + 1 : tp->nextId + 1;
+        tpClearDIOs(tp);
     }
 
     // Store end of current move as new final goal of TP
@@ -1522,6 +1592,11 @@ STATIC inline int tpAddSegmentToQueue(TP_STRUCT * const tp, TC_STRUCT * const tc
     tp_debug_print("Adding TC id %d of type %d, total length %0.08f\n",tc->id,tc->motion_type,tc->target);
 
     return TP_ERR_OK;
+}
+
+STATIC int tpAvailableSlots(const TP_STRUCT *tp)
+{
+    return tp->queue.allFull ? 0 : tp->queue.size - tp->queue._len;
 }
 
 STATIC int handleModeChange(TC_STRUCT * const prev_tc, TC_STRUCT * const tc)
@@ -1547,15 +1622,13 @@ STATIC int handleModeChange(TC_STRUCT * const prev_tc, TC_STRUCT * const tc)
 STATIC int tpSetupSyncedIO(TP_STRUCT * const tp, TC_STRUCT * const tc) {
     if (tp->syncdio.anychanged != 0) {
         tc->syncdio = tp->syncdio; //enqueue the list of DIOs that need toggling
-        tpClearDIOs(tp); // clear out the list, in order to prepare for the next time we need to use it
         return TP_ERR_OK;
     } else {
         tc->syncdio.anychanged = 0;
         return TP_ERR_NO_ACTION;
     }
-
-
 }
+#endif
 
 
 /**
@@ -1574,6 +1647,18 @@ int tpAddRigidTap(TP_STRUCT * const tp,
         return TP_ERR_FAIL;
     }
 
+#ifdef TPMOD_RUST_PROFILE
+    TC_STRUCT tc = {.tag = tag};
+    const PlannerMoveRequest request = {
+        .end = end, .velocity = vel, .maximum_velocity = ini_maxvel,
+        .acceleration = acc, .reversal_scale = scale, .kind = TC_RIGIDTAP,
+        .enables = enables,
+    };
+    return tpEnqueueRust(tp, &tc, &request);
+#else
+    if (tpAvailableSlots(tp) <= 0) {
+        return TP_ERR_FAIL;
+    }
     tp_info_print("== AddRigidTap ==\n");
 
     if(!tp->synchronized) {
@@ -1624,8 +1709,10 @@ int tpAddRigidTap(TP_STRUCT * const tp,
     int retval = tpAddSegmentToQueue(tp, &tc, true);
     tpRunOptimization(tp);
     return retval;
+#endif
 }
 
+#ifndef TPMOD_RUST_PROFILE
 STATIC blend_type_t tpCheckBlendArcType(
         TC_STRUCT const * const prev_tc,
         TC_STRUCT const * const tc) {
@@ -1669,6 +1756,8 @@ STATIC blend_type_t tpCheckBlendArcType(
 }
 
 
+#endif
+
 /**
  * Based on the nth and (n-1)th segment, find a safe final velocity for the (n-1)th segment.
  * This function also caps the target velocity if velocity ramping is enabled. If we
@@ -1676,6 +1765,7 @@ STATIC blend_type_t tpCheckBlendArcType(
  * acceleration) will speed up and slow down to reach their target velocity,
  * creating "humps" in the velocity profile.
  */
+#ifndef TPMOD_RUST_PROFILE
 STATIC int tpComputeOptimalVelocity(TP_STRUCT const * const tp, TC_STRUCT * const tc, TC_STRUCT * const prev1_tc) {
     //Calculate the maximum starting velocity vs_back of segment tc, given the
     //trajectory parameters
@@ -1713,8 +1803,10 @@ STATIC int tpComputeOptimalVelocity(TP_STRUCT const * const tp, TC_STRUCT * cons
 
     return TP_ERR_OK;
 }
+#endif
 
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Do "rising tide" optimization to find allowable final velocities for each queued segment.
  * Walk along the queue from the back to the front. Based on the "current"
@@ -1828,8 +1920,10 @@ STATIC int tpRunOptimization(TP_STRUCT * const tp) {
     tp_debug_print("Reached optimization depth limit\n");
     return TP_ERR_OK;
 }
+#endif
 
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Check for tangency between the current segment and previous segment.
  * If the current and previous segment are tangent, then flag the previous
@@ -2036,6 +2130,8 @@ STATIC tc_blend_type_t tpHandleBlendArc(TP_STRUCT * const tp, TC_STRUCT * const 
     return blend_used;
 }
 
+#endif
+
 //TODO final setup steps as separate functions
 //
 /**
@@ -2049,6 +2145,19 @@ int tpAddLine(TP_STRUCT * const tp, EmcPose end, int canon_motion_type,
             char atspeed, int indexer_jnum, struct state_tag_t tag)
 {
     if (tpErrorCheck(tp) < 0) {
+        return TP_ERR_FAIL;
+    }
+#ifdef TPMOD_RUST_PROFILE
+    TC_STRUCT tc = {.tag = tag};
+    const PlannerMoveRequest request = {
+        .end = end, .velocity = vel, .maximum_velocity = ini_maxvel,
+        .acceleration = acc, .kind = TC_LINEAR, .canon = canon_motion_type,
+        .indexer = indexer_jnum, .at_speed = atspeed, .enables = enables,
+    };
+    return tpEnqueueRust(tp, &tc, &request);
+#else
+    int available = tpAvailableSlots(tp);
+    if (available <= 0) {
         return TP_ERR_FAIL;
     }
     tp_info_print("== AddLine ==\n");
@@ -2093,7 +2202,7 @@ int tpAddLine(TP_STRUCT * const tp, EmcPose end, int canon_motion_type,
     TC_STRUCT *prev_tc;
     prev_tc = tcqLast(&tp->queue);
     handleModeChange(prev_tc, &tc);
-    if (emcmotConfig->arcBlendEnable){
+    if (emcmotConfig->arcBlendEnable && available >= 2) {
         tpHandleBlendArc(tp, &tc);
     }
     tcFinalizeLength(prev_tc);
@@ -2104,6 +2213,7 @@ int tpAddLine(TP_STRUCT * const tp, EmcPose end, int canon_motion_type,
     tpRunOptimization(tp);
 
     return retval;
+#endif
 }
 
 
@@ -2134,6 +2244,19 @@ int tpAddCircle(TP_STRUCT * const tp,
         return TP_ERR_FAIL;
     }
 
+#ifdef TPMOD_RUST_PROFILE
+    TC_STRUCT tc = {.tag = tag};
+    const PlannerMoveRequest request = {
+        .end = end, .center = center, .normal = normal, .velocity = vel,
+        .maximum_velocity = ini_maxvel, .acceleration = acc, .kind = TC_CIRCULAR,
+        .canon = canon_motion_type, .turns = turn, .at_speed = atspeed, .enables = enables,
+    };
+    return tpEnqueueRust(tp, &tc, &request);
+#else
+    int available = tpAvailableSlots(tp);
+    if (available <= 0) {
+        return TP_ERR_FAIL;
+    }
     tp_info_print("== AddCircle ==\n");
     tp_debug_print("ini_maxvel = %f\n",ini_maxvel);
 
@@ -2183,7 +2306,7 @@ int tpAddCircle(TP_STRUCT * const tp,
     prev_tc = tcqLast(&tp->queue);
 
     handleModeChange(prev_tc, &tc);
-    if (emcmotConfig->arcBlendEnable){
+    if (emcmotConfig->arcBlendEnable && available >= 2) {
         tpHandleBlendArc(tp, &tc);
         findSpiralArcLengthFit(&tc.coords.circle.xyz, &tc.coords.circle.fit);
     }
@@ -2194,9 +2317,11 @@ int tpAddCircle(TP_STRUCT * const tp,
 
     tpRunOptimization(tp);
     return retval;
+#endif
 }
 
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Adjusts blend velocity and acceleration to safe limits.
  * If we are blending between tc and nexttc, then we need to figure out what a
@@ -2226,6 +2351,14 @@ STATIC int tpComputeBlendVelocity(
     double v_reachable_this = fmin(tpCalculateTriangleVel(tc), target_vel_this);
     double v_reachable_next = fmin(tpCalculateTriangleVel(nexttc), target_vel_next);
 
+    double theta;
+
+    PmCartesian v1, v2;
+
+    tcGetEndAccelUnitVector(tc, &v1);
+    tcGetStartAccelUnitVector(nexttc, &v2);
+    findIntersectionAngle(&v1, &v2, &theta);
+
     /* Compute the maximum allowed blend time for each segment.
      * This corresponds to the minimum acceleration that will just barely reach
      * max velocity as we are 1/2 done the segment.
@@ -2246,14 +2379,6 @@ STATIC int tpComputeBlendVelocity(
     // Now, use this blend time to find the best acceleration / velocity for each segment
     *v_blend_this = fmin(v_reachable_this, t_blend * acc_this);
     *v_blend_next = fmin(v_reachable_next, t_blend * acc_next);
-
-    double theta;
-
-    PmCartesian v1, v2;
-
-    tcGetEndAccelUnitVector(tc, &v1);
-    tcGetStartAccelUnitVector(nexttc, &v2);
-    findIntersectionAngle(&v1, &v2, &theta);
 
     double cos_theta = cos(theta);
 
@@ -2312,7 +2437,6 @@ STATIC double estimateParabolicBlendPerformance(
 }
 
 
-
 /**
  * Calculate distance update from velocity and acceleration.
  */
@@ -2349,7 +2473,9 @@ STATIC int tcUpdateDistFromAccel(TC_STRUCT * const tc, double acc, double vel_de
 
     return TP_ERR_OK;
 }
+#endif
 
+#if !defined(TPMOD_RUST_PROFILE) || defined(TC_DEBUG)
 STATIC void tpDebugCycleInfo(TP_STRUCT const * const tp, TC_STRUCT const * const tc, TC_STRUCT const * const nexttc, double acc) {
 #ifdef TC_DEBUG
     // Find maximum allowed velocity from feed and machine limits
@@ -2372,7 +2498,9 @@ STATIC void tpDebugCycleInfo(TP_STRUCT const * const tp, TC_STRUCT const * const
     }
 #endif
 }
+#endif
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Compute updated position and velocity for a timestep based on a trapezoidal
  * motion profile.
@@ -2487,25 +2615,30 @@ STATIC int tpCalculateRampAccel(TP_STRUCT const * const tp,
 
     return TP_ERR_OK;
 }
+#endif
 
 void tpToggleDIOs(TC_STRUCT * const tc) {
-
+#ifdef TPMOD_RUST_PROFILE
+    planner_io_emit(&tc->syncdio, emcmotConfig->numDIO, emcmotConfig->numAIO, _DioWrite, _AioWrite);
+#else
     int i=0;
     if (tc->syncdio.anychanged != 0) { // we have DIO's to turn on or off
         for (i=0; i < emcmotConfig->numDIO; i++) {
-            if (!(tc->syncdio.dio_mask & (1 << i))) continue;
+            if (!(tc->syncdio.dio_mask & (1ULL << i))) continue;
             if (tc->syncdio.dios[i] > 0) _DioWrite(i, 1); // turn DIO[i] on
             if (tc->syncdio.dios[i] < 0) _DioWrite(i, 0); // turn DIO[i] off
         }
         for (i=0; i < emcmotConfig->numAIO; i++) {
-            if (!(tc->syncdio.aio_mask & (1 << i))) continue;
+            if (!(tc->syncdio.aio_mask & (1ULL << i))) continue;
             _AioWrite(i, tc->syncdio.aios[i]); // set AIO[i]
         }
         tc->syncdio.anychanged = 0; //we have turned them all on/off, nothing else to do for this TC the next time
     }
+#endif
 }
 
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Handle special cases for rigid tapping.
  * This function deals with updating the goal position and spindle position
@@ -2515,79 +2648,81 @@ void tpToggleDIOs(TC_STRUCT * const tc) {
 STATIC void tpUpdateRigidTapState(TP_STRUCT const * const tp,
         TC_STRUCT * const tc) {
 
-    static double old_spindlepos;
-    double new_spindlepos = emcmotStatus->spindle_status[tp->spindle.spindle_num].spindleRevs;
-    if (emcmotStatus->spindle_status[tp->spindle.spindle_num].direction < 0)
-    	new_spindlepos = -new_spindlepos;
+    PmRigidTap *tap = &tc->coords.rigidtap;
+    spindle_status_t *spindle = &emcmotStatus->spindle_status[tp->spindle.spindle_num];
+    double pos = tpGetSignedSpindlePosition(spindle);
+    RIGIDTAP_STATE next = tap->state;
 
-    switch (tc->coords.rigidtap.state) {
+    switch (tap->state) {
         case RIGIDTAP_START:
-            old_spindlepos = new_spindlepos;
-            tc->coords.rigidtap.state = TAPPING;
+            next = TAPPING;
             // Deliberate fallthrough
         case TAPPING:
-            tc_debug_print("TAPPING\n");
-            if (tc->progress >= tc->coords.rigidtap.reversal_target) {
-                // command reversal
-            	emcmotStatus->spindle_status[tp->spindle.spindle_num].speed *= -1.0 * tc->coords.rigidtap.reversal_scale;
-                tc->coords.rigidtap.state = REVERSING;
+            if (tc->progress >= tap->reversal_target) {
+                next = REVERSING;
             }
             break;
         case REVERSING:
-            tc_debug_print("REVERSING\n");
-            if (new_spindlepos < old_spindlepos) {
-                PmCartesian start, end;
-                PmCartLine *aux = &tc->coords.rigidtap.aux_xyz;
-                // we've stopped, so set a new target at the original position
-                tc->coords.rigidtap.spindlerevs_at_reversal = new_spindlepos + tp->spindle.offset;
-
-                pmCartLinePoint(&tc->coords.rigidtap.xyz, tc->progress, &start);
-                end = tc->coords.rigidtap.xyz.start;
-                pmCartLineInit(aux, &start, &end);
-                rtapi_print_msg(RTAPI_MSG_DBG, "old target = %f", tc->target);
-                tc->coords.rigidtap.reversal_target = aux->tmag;
-                tc->target = aux->tmag + 10. * tc->uu_per_rev;
-                tc->progress = 0.0;
-                rtapi_print_msg(RTAPI_MSG_DBG, "new target = %f", tc->target);
-
-                tc->coords.rigidtap.state = RETRACTION;
+            if (pos < tap->previous_spindlepos) {
+                next = RETRACTION;
             }
-            old_spindlepos = new_spindlepos;
-            tc_debug_print("Spindlepos = %f\n", new_spindlepos);
             break;
         case RETRACTION:
-            tc_debug_print("RETRACTION\n");
-            if (tc->progress >= tc->coords.rigidtap.reversal_target) {
-            	emcmotStatus->spindle_status[tp->spindle.spindle_num].speed *= -1 / tc->coords.rigidtap.reversal_scale;
-                tc->coords.rigidtap.state = FINAL_REVERSAL;
+            if (tc->progress >= tap->reversal_target) {
+                next = FINAL_REVERSAL;
             }
             break;
         case FINAL_REVERSAL:
-            tc_debug_print("FINAL_REVERSAL\n");
-            if (new_spindlepos > old_spindlepos) {
-                PmCartesian start, end;
-                PmCartLine *aux = &tc->coords.rigidtap.aux_xyz;
-                pmCartLinePoint(aux, tc->progress, &start);
-                end = tc->coords.rigidtap.xyz.start;
-                pmCartLineInit(aux, &start, &end);
-                tc->target = aux->tmag;
-                tc->progress = 0.0;
-                //No longer need spindle sync at this point
-                tc->synchronized = 0;
-                tc->target_vel = tc->maxvel;
-
-                tc->coords.rigidtap.state = FINAL_PLACEMENT;
+            if (pos > tap->previous_spindlepos) {
+                next = FINAL_PLACEMENT;
             }
-            old_spindlepos = new_spindlepos;
             break;
         case FINAL_PLACEMENT:
-            tc_debug_print("FINAL_PLACEMENT\n");
-            // this is a regular move now, it'll stop at target above.
             break;
     }
+
+    if (tap->state == RIGIDTAP_START || tap->state == REVERSING ||
+            tap->state == FINAL_REVERSAL) {
+        tap->previous_spindlepos = pos;
+    }
+    if (next == tap->state) {
+        return;
+    }
+
+    PmCartesian start;
+    switch (next) {
+        case REVERSING:
+            spindle->speed *= -1.0 * tap->reversal_scale;
+            break;
+        case RETRACTION:
+            tap->spindlerevs_at_reversal = pos + tp->spindle.offset;
+            pmCartLinePoint(&tap->xyz, tc->progress, &start);
+            pmCartLineInit(&tap->aux_xyz, &start, &tap->xyz.start);
+            tap->reversal_target = tap->aux_xyz.tmag;
+            tc->target = tap->reversal_target + 10. * tc->uu_per_rev;
+            tc->progress = 0.0;
+            break;
+        case FINAL_REVERSAL:
+            spindle->speed *= -1.0 / tap->reversal_scale;
+            break;
+        case FINAL_PLACEMENT:
+            pmCartLinePoint(&tap->aux_xyz, tc->progress, &start);
+            pmCartLineInit(&tap->aux_xyz, &start, &tap->xyz.start);
+            tc->target = tap->aux_xyz.tmag;
+            tc->progress = 0.0;
+            tc->synchronized = TC_SYNC_NONE;
+            tc->target_vel = tc->maxvel;
+            break;
+        default:
+            break;
+    }
+    tc_debug_print("Rigid tap state %d -> %d\n", tap->state, next);
+    tap->state = next;
 }
+#endif
 
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Update emcMotStatus with information about trajectory motion.
  * Based on the specified trajectory segment tc, read its progress and status
@@ -2632,8 +2767,10 @@ STATIC int tpUpdateMovementStatus(TP_STRUCT * const tp, TC_STRUCT const * const 
     emcPoseSub(&tc_pos, &tp->currentPos, &emcmotStatus->dtg);
     return TP_ERR_OK;
 }
+#endif
 
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Do a parabolic blend by updating the nexttc.
  * Perform the actual blending process by updating the target velocity for the
@@ -2665,8 +2802,10 @@ STATIC void tpUpdateBlend(TP_STRUCT * const tp, TC_STRUCT * const tc,
     //Restore the original target velocity
     nexttc->target_vel = save_vel;
 }
+#endif
 
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Cleanup if tc is not valid (empty queue).
  * If the program ends, or we hit QUEUE STARVATION, do a soft reset on the trajectory planner.
@@ -2687,6 +2826,7 @@ STATIC void tpHandleEmptyQueue(TP_STRUCT * const tp)
 
     tpResume(tp);
 }
+#endif
 
 /** Wrapper function to unlock rotary axes */
 STATIC void tpSetRotaryUnlock(int axis, int unlock) {
@@ -2699,6 +2839,7 @@ STATIC int tpGetRotaryIsUnlocked(int axis) {
 }
 
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Cleanup after a trajectory segment is complete.
  * If the current move is complete and we're not waiting on the spindle for
@@ -2712,15 +2853,6 @@ STATIC int tpCompleteSegment(TP_STRUCT * const tp,
         return TP_ERR_FAIL;
     }
 
-    // if we're synced, and this move is ending, save the
-    // spindle position so the next synced move can be in
-    // the right place.
-    if(tc->synchronized != TC_SYNC_NONE) {
-        tp->spindle.offset += tc->target / tc->uu_per_rev;
-    } else {
-        tp->spindle.offset = 0.0;
-    }
-
     if(tc->indexer_jnum != -1) {
         // this was an indexing move, so before we remove it we must
         // relock the joint for the locking indexer axis
@@ -2729,6 +2861,13 @@ STATIC int tpCompleteSegment(TP_STRUCT * const tp,
         // otherwise, just come back later and check again
         if(tpGetRotaryIsUnlocked(tc->indexer_jnum))
             return TP_ERR_FAIL;
+    }
+
+    // Advance the spindle offset once, after any locking joint is locked.
+    if(tc->synchronized != TC_SYNC_NONE) {
+        tp->spindle.offset += tc->target / tc->uu_per_rev;
+    } else {
+        tp->spindle.offset = 0.0;
     }
 
     //Clear status flags associated since segment is done
@@ -2787,8 +2926,20 @@ STATIC tp_err_t tpHandleAbort(TP_STRUCT * const tp, TC_STRUCT * const tc,
     }  //FIXME consistent error codes
     return TP_ERR_SLOWING;
 }
+#endif
 
 
+STATIC int tpAllSpindlesAtSpeed(void)
+{
+    for (int s = 0; s < emcmotConfig->numSpindles; ++s) {
+        if (!emcmotStatus->spindle_status[s].at_speed) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Check if the spindle has reached the required speed for a move.
  * Returns a "wait" code if the spindle needs to spin up before a move and it
@@ -2797,7 +2948,6 @@ STATIC tp_err_t tpHandleAbort(TP_STRUCT * const tp, TC_STRUCT * const tc,
  */
 STATIC tp_err_t tpCheckAtSpeed(TP_STRUCT * const tp, TC_STRUCT * const tc)
 {
-	int s;
     // this is no longer the segment we were waiting_for_index for
     if (MOTION_ID_VALID(tp->spindle.waiting_for_index) && tp->spindle.waiting_for_index != tc->id)
     {
@@ -2817,11 +2967,8 @@ STATIC tp_err_t tpCheckAtSpeed(TP_STRUCT * const tp, TC_STRUCT * const tc)
     }
 
     if (MOTION_ID_VALID(tp->spindle.waiting_for_atspeed)) {
-        for (s = 0; s < emcmotConfig->numSpindles; s++){
-            if(!emcmotStatus->spindle_status[s].at_speed) {
-                // spindle is still not at the right speed, so wait another cycle
-                return TP_ERR_WAITING;
-            }
+        if (!tpAllSpindlesAtSpeed()) {
+            return TP_ERR_WAITING;
         }
         // not waiting any more
         tp->spindle.waiting_for_atspeed = MOTION_INVALID_ID;
@@ -2838,6 +2985,7 @@ STATIC tp_err_t tpCheckAtSpeed(TP_STRUCT * const tp, TC_STRUCT * const tc)
             tp->spindle.waiting_for_index = MOTION_INVALID_ID;
             tc->sync_accel = 1;
             tp->spindle.revs = 0;
+            tp->execTag = tc->tag;
         }
     }
     return TP_ERR_OK;
@@ -2891,14 +3039,9 @@ STATIC tp_err_t tpActivateSegment(TP_STRUCT * const tp, TC_STRUCT * const tc) {
     int needs_atspeed = tc->atspeed ||
         (tc->synchronized == TC_SYNC_POSITION && !(emcmotStatus->spindleSync));
 
-    if (needs_atspeed){
-        int s;
-        for (s = 0; s < emcmotConfig->numSpindles; s++){
-            if (!emcmotStatus->spindle_status[s].at_speed) {
-                tp->spindle.waiting_for_atspeed = tc->id;
-                return TP_ERR_WAITING;
-            }
-        }
+    if (needs_atspeed && !tpAllSpindlesAtSpeed()) {
+        tp->spindle.waiting_for_atspeed = tc->id;
+        return TP_ERR_WAITING;
     }
 
     if (tc->indexer_jnum != -1) {
@@ -2941,8 +3084,10 @@ STATIC tp_err_t tpActivateSegment(TP_STRUCT * const tp, TC_STRUCT * const tc) {
 
     return TP_ERR_OK;
 }
+#endif
 
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Run velocity mode synchronization.
  * Update requested velocity to follow the spindle's velocity (scaled by feed rate).
@@ -2973,7 +3118,6 @@ STATIC void tpSyncPositionMode(TP_STRUCT * const tp, TC_STRUCT * const tc,
 
     double spindle_pos = tpGetSignedSpindlePosition(&emcmotStatus->spindle_status[tp->spindle.spindle_num]);
     tp_debug_print("Spindle at %f\n",spindle_pos);
-    double spindle_vel, target_vel;
     double oldrevs = tp->spindle.revs;
 
     if ((tc->motion_type == TC_RIGIDTAP) && (tc->coords.rigidtap.state == RETRACTION ||
@@ -2984,6 +3128,7 @@ STATIC void tpSyncPositionMode(TP_STRUCT * const tp, TC_STRUCT * const tc,
         tp->spindle.revs = spindle_pos;
     }
 
+    double spindle_vel, target_vel;
     double pos_desired = (tp->spindle.revs - tp->spindle.offset) * tc->uu_per_rev;
     double pos_error = pos_desired - tc->progress;
 
@@ -3034,8 +3179,10 @@ STATIC void tpSyncPositionMode(TP_STRUCT * const tp, TC_STRUCT * const tc,
         nexttc->target_vel = tc->target_vel;
     }
 }
+#endif
 
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Perform parabolic blending if needed between segments and handle status updates.
  * This isolates most of the parabolic blend stuff to make the code path
@@ -3065,8 +3212,10 @@ STATIC int tpDoParabolicBlending(TP_STRUCT * const tp, TC_STRUCT * const tc,
 
     return TP_ERR_OK;
 }
+#endif
 
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Do a complete update on one segment.
  * Handles the majority of updates on a single segment for the current cycle.
@@ -3085,21 +3234,17 @@ STATIC int tpUpdateCycle(TP_STRUCT * const tp,
         tc->vel_at_blend_start = tc->currentvel;
     }
 
+    double acc = 0.0;
     // Run cycle update with stored cycle time
-    int res_accel = 1;
-    double acc=0, vel_desired=0;
+    double vel_desired = 0.0;
+    int res_accel = TP_ERR_FAIL;
 
-    // If the slowdown is not too great, use velocity ramping instead of trapezoidal velocity
-    // Also, don't ramp up for parabolic blends
     if (tc->accel_mode && tc->term_cond == TC_TERM_COND_TANGENT) {
         res_accel = tpCalculateRampAccel(tp, tc, nexttc, &acc, &vel_desired);
     }
-
-    // Check the return in case the ramp calculation failed, fall back to trapezoidal
     if (res_accel != TP_ERR_OK) {
         tpCalculateTrapezoidalAccel(tp, tc, nexttc, &acc, &vel_desired);
     }
-
     tcUpdateDistFromAccel(tc, acc, vel_desired, tp->reverse_run);
     tpDebugCycleInfo(tp, tc, nexttc, acc);
 
@@ -3123,8 +3268,10 @@ STATIC int tpUpdateCycle(TP_STRUCT * const tp,
 
     return res_set;
 }
+#endif
 
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Send default values to status structure.
  */
@@ -3137,8 +3284,10 @@ STATIC int tpUpdateInitialStatus(TP_STRUCT const * const tp) {
     emcmotStatus->current_vel = 0.0;
     return TP_ERR_OK;
 }
+#endif
 
 
+#ifndef TPMOD_RUST_PROFILE
 /**
  * Flag a segment as needing a split cycle.
  * In addition to flagging a segment as splitting, do any preparations to store
@@ -3177,6 +3326,7 @@ STATIC int tpCheckEndCondition(TP_STRUCT const * const tp, TC_STRUCT * const tc,
     //Initial guess at dt for next round
     double dx = tcGetDistanceToGo(tc, tp->reverse_run);
     tc_debug_print("tpCheckEndCondition: dx = %e\n",dx);
+
 
     if (dx <= TP_POS_EPSILON) {
         //If the segment is close to the target position, then we assume that it's done.
@@ -3274,8 +3424,10 @@ STATIC int tpCheckEndCondition(TP_STRUCT const * const tp, TC_STRUCT * const tc,
     }
     return TP_ERR_OK;
 }
+#endif
 
 
+#ifndef TPMOD_RUST_PROFILE
 STATIC int tpHandleSplitCycle(TP_STRUCT * const tp, TC_STRUCT * const tc,
         TC_STRUCT * const nexttc)
 {
@@ -3336,11 +3488,13 @@ STATIC int tpHandleSplitCycle(TP_STRUCT * const tp, TC_STRUCT * const tc,
     int queue_dir_step = tp->reverse_run ? -1 : 1;
     TC_STRUCT *next2tc = tcqItem(&tp->queue, queue_dir_step*2);
 
+    // Updating nexttc schedules its following cycle and may overwrite cycle_time.
+    // Decide which segment owns this split cycle using the time actually allotted.
+    const bool first_has_majority = tc->term_cond == TC_TERM_COND_TANGENT &&
+        tc->cycle_time > nexttc->cycle_time;
     tpUpdateCycle(tp, nexttc, next2tc);
 
-    // Update status for the split portion
-    // FIXME redundant tangent check, refactor to switch
-    if (tc->cycle_time > nexttc->cycle_time && tc->term_cond == TC_TERM_COND_TANGENT) {
+    if (first_has_majority) {
         //Majority of time spent in current segment
         tpToggleDIOs(tc);
         tpUpdateMovementStatus(tp, tc);
@@ -3388,6 +3542,272 @@ STATIC int tpHandleRegularCycle(TP_STRUCT * const tp,
     }
     return TP_ERR_OK;
 }
+#else
+
+// Rust receives the offsets from this build instead of duplicating TC_STRUCT.
+typedef struct {
+    size_t motion, sync, splitting, remove, progress, target;
+    size_t termination, period, velocity, exit;
+    size_t id, active, canon, acceleration_mode, final_velocity, at_speed;
+    size_t indexer, blending_next, final_decel, is_blending, sync_accel, pitch;
+    size_t active_depth, enables, requested_velocity, tag;
+    size_t target_velocity, blend_start, blend_velocity;
+    size_t maximum_velocity, geometry;
+    size_t acceleration, tangential_ratio, kink_accel_prev, kink_accel_next;
+    size_t blend_prev, tolerance, finalized, optimization_state;
+} PlannerCycleFields;
+
+typedef struct {
+    size_t position, goal, done, depth, active_depth, aborting, pausing, exec_id;
+    size_t motion, sync, reverse, spindle_offset, spindle_revs, waiting_index, waiting_speed;
+    size_t exec_tag, tag_size, velocity_limit;
+} PlannerFields;
+
+typedef struct {
+    size_t queue_length, requested_velocity, velocity, spindle_sync;
+    size_t distance_to_go, distance, enables_new, enables_queued, net_feed_scale, stepping;
+} PlannerMotionFields;
+
+typedef struct {
+    size_t index_enable, revolutions, direction, feedback_speed, command_speed;
+} PlannerSpindleFields;
+
+typedef struct {
+    PlannerCycleFields fields;
+    PlannerFields planner_fields;
+    PlannerMotionFields motion_fields;
+    PlannerSpindleFields spindle_fields;
+    int (*all_spindles_ready)(void);
+    spindle_status_t *(*selected_spindle)(TP_STRUCT *);
+    void (*set_rotary_unlock)(int, int);
+    int (*rotary_unlocked)(int);
+    void (*stale_wait)(int, int, int);
+    void (*pop_error)(int);
+    void (*split_error)(const TC_STRUCT *, double);
+    void (*debug_step)(const TP_STRUCT *, const TC_STRUCT *, const TC_STRUCT *, double);
+    void (*write_io)(TC_STRUCT *);
+    int (*get_pose)(const TC_STRUCT *, int, EmcPose *);
+    void (*invalid_displacement)(const TP_STRUCT *, const EmcPose *);
+    void (*invalid_termination)(const TC_STRUCT *);
+} PlannerCycleOps;
+
+extern int planner_run_cycle(TP_STRUCT *, TC_QUEUE_STRUCT *, size_t, double, int,
+        emcmot_status_t *, double, double, const PlannerCycleOps *);
+_Static_assert(sizeof(EmcPose) == 9 * sizeof(double), "Rust EmcPose layout");
+_Static_assert(offsetof(EmcPose, a) == 3 * sizeof(double) &&
+               offsetof(EmcPose, u) == 6 * sizeof(double), "Rust EmcPose offsets");
+
+static spindle_status_t *tpSelectedSpindle(TP_STRUCT *tp)
+{
+    return &emcmotStatus->spindle_status[tp->spindle.spindle_num];
+}
+
+static void tpReportStaleWait(int previous, int current, int index_wait)
+{
+    rtapi_print_msg(RTAPI_MSG_ERR, "Was waiting for %s on motion id %d, but reached id %d\n",
+            index_wait ? "index" : "atspeed", previous, current);
+}
+
+static void tpReportPopError(int result)
+{
+    rtapi_print_msg(RTAPI_MSG_ERR, "Got error %d from tcqPop!\n", result);
+}
+
+static void tpReportSplitError(const TC_STRUCT *tc, double time)
+{
+    rtapi_print_msg(RTAPI_MSG_ERR,
+            "already splitting on id %d with cycle time %.16g, dx = %.16g, split time %.12g\n",
+            tc->id, tc->cycle_time, tc->target - tc->progress, time);
+}
+
+static void tpReportInvalidTermination(const TC_STRUCT *tc)
+{
+    rtapi_print_msg(RTAPI_MSG_ERR, "unknown term cond %d in segment %d\n", tc->term_cond, tc->id);
+}
+
+static void tpReportInvalidDisplacement(const TP_STRUCT *tp, const EmcPose *disp)
+{
+    rtapi_print_msg(RTAPI_MSG_ERR, "Invalid displacement on id %d: (%.12g, %.12g, %.12g)\n",
+            tp->execId, disp->tran.x, disp->tran.y, disp->tran.z);
+}
+
+static const PlannerCycleOps rust_cycle = {
+    .fields = {
+        .motion = offsetof(TC_STRUCT, motion_type),
+        .sync = offsetof(TC_STRUCT, synchronized),
+        .splitting = offsetof(TC_STRUCT, splitting),
+        .remove = offsetof(TC_STRUCT, remove),
+        .progress = offsetof(TC_STRUCT, progress),
+        .target = offsetof(TC_STRUCT, target),
+        .termination = offsetof(TC_STRUCT, term_cond),
+        .period = offsetof(TC_STRUCT, cycle_time),
+        .velocity = offsetof(TC_STRUCT, currentvel),
+        .exit = offsetof(TC_STRUCT, term_vel),
+        .id = offsetof(TC_STRUCT, id),
+        .active = offsetof(TC_STRUCT, active),
+        .canon = offsetof(TC_STRUCT, canon_motion_type),
+        .acceleration_mode = offsetof(TC_STRUCT, accel_mode),
+        .final_velocity = offsetof(TC_STRUCT, finalvel),
+        .at_speed = offsetof(TC_STRUCT, atspeed),
+        .indexer = offsetof(TC_STRUCT, indexer_jnum),
+        .blending_next = offsetof(TC_STRUCT, blending_next),
+        .final_decel = offsetof(TC_STRUCT, on_final_decel),
+        .is_blending = offsetof(TC_STRUCT, is_blending),
+        .sync_accel = offsetof(TC_STRUCT, sync_accel),
+        .pitch = offsetof(TC_STRUCT, uu_per_rev),
+        .active_depth = offsetof(TC_STRUCT, active_depth),
+        .enables = offsetof(TC_STRUCT, enables),
+        .requested_velocity = offsetof(TC_STRUCT, reqvel),
+        .tag = offsetof(TC_STRUCT, tag),
+        .target_velocity = offsetof(TC_STRUCT, target_vel),
+        .blend_start = offsetof(TC_STRUCT, vel_at_blend_start),
+        .blend_velocity = offsetof(TC_STRUCT, blend_vel),
+        .maximum_velocity = offsetof(TC_STRUCT, maxvel),
+        .geometry = offsetof(TC_STRUCT, coords),
+        .acceleration = offsetof(TC_STRUCT, maxaccel),
+        .tangential_ratio = offsetof(TC_STRUCT, acc_ratio_tan),
+        .kink_accel_prev = offsetof(TC_STRUCT, kink_accel_reduce_prev),
+        .kink_accel_next = offsetof(TC_STRUCT, kink_accel_reduce),
+        .blend_prev = offsetof(TC_STRUCT, blend_prev),
+        .tolerance = offsetof(TC_STRUCT, tolerance),
+        .finalized = offsetof(TC_STRUCT, finalized),
+        .optimization_state = offsetof(TC_STRUCT, optimization_state),
+    },
+    .planner_fields = {
+        .position = offsetof(TP_STRUCT, currentPos),
+        .goal = offsetof(TP_STRUCT, goalPos),
+        .done = offsetof(TP_STRUCT, done),
+        .depth = offsetof(TP_STRUCT, depth),
+        .active_depth = offsetof(TP_STRUCT, activeDepth),
+        .aborting = offsetof(TP_STRUCT, aborting),
+        .pausing = offsetof(TP_STRUCT, pausing),
+        .exec_id = offsetof(TP_STRUCT, execId),
+        .motion = offsetof(TP_STRUCT, motionType),
+        .sync = offsetof(TP_STRUCT, synchronized),
+        .reverse = offsetof(TP_STRUCT, reverse_run),
+        .spindle_offset = offsetof(TP_STRUCT, spindle.offset),
+        .spindle_revs = offsetof(TP_STRUCT, spindle.revs),
+        .waiting_index = offsetof(TP_STRUCT, spindle.waiting_for_index),
+        .waiting_speed = offsetof(TP_STRUCT, spindle.waiting_for_atspeed),
+        .exec_tag = offsetof(TP_STRUCT, execTag),
+        .tag_size = sizeof(struct state_tag_t),
+        .velocity_limit = offsetof(TP_STRUCT, vLimit),
+    },
+    .motion_fields = {
+        .queue_length = offsetof(emcmot_status_t, tcqlen),
+        .requested_velocity = offsetof(emcmot_status_t, requested_vel),
+        .velocity = offsetof(emcmot_status_t, current_vel),
+        .spindle_sync = offsetof(emcmot_status_t, spindleSync),
+        .distance_to_go = offsetof(emcmot_status_t, distance_to_go),
+        .distance = offsetof(emcmot_status_t, dtg),
+        .enables_new = offsetof(emcmot_status_t, enables_new),
+        .enables_queued = offsetof(emcmot_status_t, enables_queued),
+        .net_feed_scale = offsetof(emcmot_status_t, net_feed_scale),
+        .stepping = offsetof(emcmot_status_t, stepping),
+    },
+    .spindle_fields = {
+        .index_enable = offsetof(spindle_status_t, spindle_index_enable),
+        .revolutions = offsetof(spindle_status_t, spindleRevs),
+        .direction = offsetof(spindle_status_t, direction),
+        .feedback_speed = offsetof(spindle_status_t, spindleSpeedIn),
+        .command_speed = offsetof(spindle_status_t, speed),
+    },
+    .all_spindles_ready = tpAllSpindlesAtSpeed,
+    .selected_spindle = tpSelectedSpindle,
+    .set_rotary_unlock = tpSetRotaryUnlock,
+    .rotary_unlocked = tpGetRotaryIsUnlocked,
+    .stale_wait = tpReportStaleWait,
+    .pop_error = tpReportPopError,
+    .split_error = tpReportSplitError,
+#ifdef TC_DEBUG
+    .debug_step = tpDebugCycleInfo,
+#endif
+    .write_io = tpToggleDIOs,
+    .get_pose = tcGetPosReal,
+    .invalid_displacement = tpReportInvalidDisplacement,
+    .invalid_termination = tpReportInvalidTermination,
+};
+
+struct PlannerControlFields {
+    const PlannerFields *planner;
+    const PlannerMotionFields *status;
+    size_t queue_size, next_id, pending_io, cycle_time;
+    size_t initial_velocity, maximum_velocity, acceleration_limit, maximum_acceleration;
+    size_t maximum_rotation_velocity, maximum_rotation_acceleration;
+    size_t termination, tolerance, pitch, spindle_number, motion_flag;
+};
+
+_Static_assert(sizeof(EMCMOT_MOTION_FLAG) == 2 && EMCMOT_MOTION_INPOS_BIT == 2,
+        "Rust planner motion flag layout");
+
+static const PlannerControlFields rust_control = {
+    .planner = &rust_cycle.planner_fields,
+    .status = &rust_cycle.motion_fields,
+    .queue_size = offsetof(TP_STRUCT, queueSize),
+    .next_id = offsetof(TP_STRUCT, nextId),
+    .pending_io = offsetof(TP_STRUCT, syncdio),
+    .cycle_time = offsetof(TP_STRUCT, cycleTime),
+    .initial_velocity = offsetof(TP_STRUCT, ini_maxvel),
+    .maximum_velocity = offsetof(TP_STRUCT, vMax),
+    .acceleration_limit = offsetof(TP_STRUCT, aLimit),
+    .maximum_acceleration = offsetof(TP_STRUCT, aMax),
+    .maximum_rotation_velocity = offsetof(TP_STRUCT, wMax),
+    .maximum_rotation_acceleration = offsetof(TP_STRUCT, wDotMax),
+    .termination = offsetof(TP_STRUCT, termCond),
+    .tolerance = offsetof(TP_STRUCT, tolerance),
+    .pitch = offsetof(TP_STRUCT, uu_per_rev),
+    .spindle_number = offsetof(TP_STRUCT, spindle.spindle_num),
+    .motion_flag = offsetof(emcmot_status_t, motionFlag),
+};
+
+typedef struct {
+    PmCartesian accel, velocity;
+    double max_feed_scale, kink_ratio;
+    int depth, enabled, gap_cycles;
+} PlannerBlendConfig;
+
+typedef struct {
+    const PlannerCycleFields *record;
+    const PlannerFields *planner;
+    size_t nominal_length, kink_velocity;
+    size_t segment_io, pending_io, next_id, cycle_time, termination, planner_tolerance, pitch;
+} PlannerEnqueueOps;
+
+extern int planner_enqueue_live(TP_STRUCT *, TC_QUEUE_STRUCT *, TC_STRUCT *, TC_STRUCT *,
+        size_t, const PlannerMoveRequest *, const PlannerBlendConfig *, const PlannerEnqueueOps *);
+
+static const PlannerEnqueueOps rust_enqueue = {
+    .record = &rust_cycle.fields,
+    .planner = &rust_cycle.planner_fields,
+    .nominal_length = offsetof(TC_STRUCT, nominal_length),
+    .kink_velocity = offsetof(TC_STRUCT, kink_vel),
+    .segment_io = offsetof(TC_STRUCT, syncdio),
+    .pending_io = offsetof(TP_STRUCT, syncdio),
+    .next_id = offsetof(TP_STRUCT, nextId),
+    .cycle_time = offsetof(TP_STRUCT, cycleTime),
+    .termination = offsetof(TP_STRUCT, termCond),
+    .planner_tolerance = offsetof(TP_STRUCT, tolerance),
+    .pitch = offsetof(TP_STRUCT, uu_per_rev),
+};
+
+static int tpEnqueueRust(TP_STRUCT *tp, TC_STRUCT *tc, const PlannerMoveRequest *request)
+{
+    TC_STRUCT arc = {0};
+    PlannerBlendConfig config = {
+        .max_feed_scale = emcmotConfig->maxFeedScale,
+        .kink_ratio = emcmotConfig->arcBlendTangentKinkRatio,
+        .depth = emcmotConfig->arcBlendOptDepth,
+        .enabled = emcmotConfig->arcBlendEnable,
+        .gap_cycles = emcmotConfig->arcBlendGapCycles,
+    };
+    if (config.enabled) {
+        tpGetMachineAccelBounds(&config.accel);
+        tpGetMachineVelBounds(&config.velocity);
+    }
+    return planner_enqueue_live(tp, &tp->queue, tc, &arc, sizeof(*tc), request,
+            &config, &rust_enqueue);
+}
+#endif
 
 
 /**
@@ -3400,6 +3820,11 @@ STATIC int tpHandleRegularCycle(TP_STRUCT * const tp,
  */
 int tpRunCycle(TP_STRUCT * const tp, long period)
 {
+#ifdef TPMOD_RUST_PROFILE
+    return planner_run_cycle(tp, &tp->queue, sizeof(TC_STRUCT), tp->cycleTime,
+            tp->reverse_run, emcmotStatus, emcmotConfig->arcBlendRampFreq,
+            emcmotConfig->maxFeedScale, &rust_cycle);
+#else
     //Pointers to current and next trajectory component
     TC_STRUCT *tc;
     TC_STRUCT *nexttc;
@@ -3511,9 +3936,13 @@ int tpRunCycle(TP_STRUCT * const tp, long period)
     }
 
     return TP_ERR_OK;
+#endif
 }
 
 int tpSetSpindleSync(TP_STRUCT * const tp, int spindle, double sync, int mode) {
+#ifdef TPMOD_RUST_PROFILE
+    return planner_set_spindle_sync_live(tp, spindle, sync, mode, &rust_control);
+#else
     if(sync) {
         if (mode) {
             tp->synchronized = TC_SYNC_VELOCITY;
@@ -3526,28 +3955,40 @@ int tpSetSpindleSync(TP_STRUCT * const tp, int spindle, double sync, int mode) {
         tp->synchronized = 0;
 
     return TP_ERR_OK;
+#endif
 }
 
 int tpPause(TP_STRUCT * const tp)
 {
+#ifdef TPMOD_RUST_PROFILE
+    return planner_pause_live(tp, 1, &rust_control);
+#else
     if (0 == tp) {
         return TP_ERR_FAIL;
     }
     tp->pausing = 1;
     return TP_ERR_OK;
+#endif
 }
 
 int tpResume(TP_STRUCT * const tp)
 {
+#ifdef TPMOD_RUST_PROFILE
+    return planner_pause_live(tp, 0, &rust_control);
+#else
     if (0 == tp) {
         return TP_ERR_FAIL;
     }
     tp->pausing = 0;
     return TP_ERR_OK;
+#endif
 }
 
 int tpAbort(TP_STRUCT * const tp)
 {
+#ifdef TPMOD_RUST_PROFILE
+    return planner_abort_live(tp, &rust_control);
+#else
     if (0 == tp) {
         return TP_ERR_FAIL;
     }
@@ -3558,6 +3999,7 @@ int tpAbort(TP_STRUCT * const tp)
         tp->aborting = 1;
     }
     return tpClearDIOs(tp); //clears out any already cached DIOs
+#endif
 }
 
 int tpGetMotionType(TP_STRUCT * const tp)
@@ -3606,30 +4048,46 @@ int tpActiveDepth(TP_STRUCT * const tp)
 }
 
 int tpSetAout(TP_STRUCT * const tp, unsigned char index, double start, double end) {
-    if (0 == tp) {
+    if (0 == tp || index >= EMCMOT_MAX_AIO) {
         return TP_ERR_FAIL;
     }
+#ifdef TPMOD_RUST_PROFILE
+    return planner_io_set_analog(&tp->syncdio, index, start);
+#else
     tp->syncdio.anychanged = 1; //something has changed
-    tp->syncdio.aio_mask |= (1 << index);
+    tp->syncdio.aio_mask |= (1ULL << index);
     tp->syncdio.aios[index] = start;
     return TP_ERR_OK;
+#endif
 }
 
 int tpSetDout(TP_STRUCT * const tp, int index, unsigned char start, unsigned char end) {
-    if (0 == tp) {
+    if (0 == tp || (unsigned)index >= EMCMOT_MAX_DIO) {
         return TP_ERR_FAIL;
     }
+#ifdef TPMOD_RUST_PROFILE
+    return planner_io_set_digital(&tp->syncdio, index, start);
+#else
     tp->syncdio.anychanged = 1; //something has changed
-    tp->syncdio.dio_mask |= (1 << index);
+    tp->syncdio.dio_mask |= (1ULL << index);
     if (start > 0)
         tp->syncdio.dios[index] = 1; // the end value can't be set from canon currently, and has the same value as start
     else
         tp->syncdio.dios[index] = -1;
     return TP_ERR_OK;
+#endif
 }
 
 int tpSetRunDir(TP_STRUCT * const tp, tc_direction_t dir)
 {
+#ifdef TPMOD_RUST_PROFILE
+    int result = planner_set_direction_live(tp, emcmotStatus, dir, &rust_control);
+    if (result == TP_ERR_INVALID) {
+        rtapi_print_msg(RTAPI_MSG_ERR, "Invalid direction flag in SetRunDir");
+        return TP_ERR_FAIL;
+    }
+    return result;
+#else
     // Can't change direction while moving
     if (tpIsMoving(tp)) {
         return TP_ERR_FAIL;
@@ -3644,6 +4102,7 @@ int tpSetRunDir(TP_STRUCT * const tp, tc_direction_t dir)
             rtapi_print_msg(RTAPI_MSG_ERR,"Invalid direction flag in SetRunDir");
             return TP_ERR_FAIL;
     }
+#endif
 }
 
 int tpIsMoving(TP_STRUCT const * const tp)
