@@ -12,24 +12,31 @@
 *
 ********************************************************************/
 
-#include "rtapi_math.h"
 #include "kinematics.h"		/* these decls */
+
+// Keep the LinuxCNC ABI in C; the XY rotation is computed in Rust.
+typedef void rotate_transform(double axes[9]);
+extern rotate_transform rust_rotate_forward, rust_rotate_inverse;
 
 int kinematicsForward(const double *joints,
 		      EmcPose * pos,
 		      const KINEMATICS_FORWARD_FLAGS * fflags,
 		      KINEMATICS_INVERSE_FLAGS * iflags)
 {
-    double c_rad = -joints[5]*M_PI/180;
-    pos->tran.x = joints[0] * cos(c_rad) - joints[1] * sin(c_rad);
-    pos->tran.y = joints[0] * sin(c_rad) + joints[1] * cos(c_rad);
-    pos->tran.z = joints[2];
-    pos->a = joints[3];
-    pos->b = joints[4];
-    pos->c = joints[5];
-    pos->u = joints[6];
-    pos->v = joints[7];
-    pos->w = joints[8];
+    double axes[9] = {
+        joints[0], joints[1], joints[2], joints[3], joints[4],
+        joints[5], joints[6], joints[7], joints[8]
+    };
+    rust_rotate_forward(axes);
+    pos->tran.x = axes[0];
+    pos->tran.y = axes[1];
+    pos->tran.z = axes[2];
+    pos->a = axes[3];
+    pos->b = axes[4];
+    pos->c = axes[5];
+    pos->u = axes[6];
+    pos->v = axes[7];
+    pos->w = axes[8];
 
     return 0;
 }
@@ -39,16 +46,20 @@ int kinematicsInverse(const EmcPose * pos,
 		      const KINEMATICS_INVERSE_FLAGS * iflags,
 		      KINEMATICS_FORWARD_FLAGS * fflags)
 {
-    double c_rad = pos->c*M_PI/180;
-    joints[0] = pos->tran.x * cos(c_rad) - pos->tran.y * sin(c_rad);
-    joints[1] = pos->tran.x * sin(c_rad) + pos->tran.y * cos(c_rad);
-    joints[2] = pos->tran.z;
-    joints[3] = pos->a;
-    joints[4] = pos->b;
-    joints[5] = pos->c;
-    joints[6] = pos->u;
-    joints[7] = pos->v;
-    joints[8] = pos->w;
+    double axes[9] = {
+        pos->tran.x, pos->tran.y, pos->tran.z,
+        pos->a, pos->b, pos->c, pos->u, pos->v, pos->w
+    };
+    rust_rotate_inverse(axes);
+    joints[0] = axes[0];
+    joints[1] = axes[1];
+    joints[2] = axes[2];
+    joints[3] = axes[3];
+    joints[4] = axes[4];
+    joints[5] = axes[5];
+    joints[6] = axes[6];
+    joints[7] = axes[7];
+    joints[8] = axes[8];
 
     return 0;
 }

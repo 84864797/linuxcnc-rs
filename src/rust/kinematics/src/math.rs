@@ -5,10 +5,18 @@ extern "C" {
     fn cos(x: f64) -> f64;
 }
 
+pub fn sin_radians(radians: f64) -> f64 {
+    unsafe { sin(radians) }
+}
+
+pub fn cos_radians(radians: f64) -> f64 {
+    unsafe { cos(radians) }
+}
+
 pub fn sin_degs(degrees: f64) -> f64 {
-    unsafe { sin(degrees * (core::f64::consts::PI / 180.0)) }
+    sin_radians(degrees * (core::f64::consts::PI / 180.0))
 }
 
 pub fn cos_degs(degrees: f64) -> f64 {
-    unsafe { cos(degrees * (core::f64::consts::PI / 180.0)) }
+    cos_radians(degrees * (core::f64::consts::PI / 180.0))
 }
