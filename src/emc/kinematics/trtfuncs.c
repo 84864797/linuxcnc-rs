@@ -33,11 +33,11 @@
 
 #include "motion.h"
 #include "hal.h"
-#include "rtapi_math.h"
 #include "rtapi_string.h"
 #include "rtapi_ctype.h"
 
 static int trtfuncs_max_joints;
+static int trt_ready;
 
 // joint number assignments (-1 ==> not assigned)
 static int JX = -1;
@@ -68,6 +68,7 @@ int trtKinematicsSetup(const int   comp_id,
                        kparms*     kp)
 {
     int i,jno,res=0;
+    trt_ready = 0;
     int axis_idx_for_jno[EMCMOT_MAX_JOINTS];
     int rqdjoints = strlen(kp->required_coordinates);
 
@@ -141,6 +142,7 @@ int trtKinematicsSetup(const int   comp_id,
     res += hal_pin_float_newf(HAL_IN, &(haldata->tool_offset), comp_id,
                  "%s.tool-offset",kp->halprefix);
     if (res) {goto error;}
+    trt_ready = 1;
     return 0;
 
 error:
@@ -148,206 +150,88 @@ error:
     return -1;
 } // trtKinematicsSetup()
 
+
+// Keep the LinuxCNC ABI and principal/duplicate joint mapping in C.
+typedef void trt_transform(double axes[9], const double params[7]);
+extern trt_transform trt_ac_forward, trt_ac_inverse, trt_bc_forward, trt_bc_inverse;
+
+static void transform(trt_transform *compute, double axes[9])
+{
+    // HAL pin addresses and values may change after setup.
+    const double params[7] = {
+        *haldata->x_rot_point, *haldata->y_rot_point, *haldata->z_rot_point,
+        *haldata->x_offset, *haldata->y_offset, *haldata->z_offset,
+        *haldata->tool_offset
+    };
+    compute(axes, params);
+}
+
+static int forward(trt_transform *compute, const double *joints, EmcPose *pos)
+{
+    if (!trt_ready || !joints || !pos) return -1;
+    double axes[9] = {
+        joints[JX], joints[JY], joints[JZ],
+        JA < 0 ? 0 : joints[JA], JB < 0 ? 0 : joints[JB], joints[JC],
+        JU < 0 ? 0 : joints[JU], JV < 0 ? 0 : joints[JV], JW < 0 ? 0 : joints[JW]
+    };
+    transform(compute, axes);
+    pos->tran.x = axes[0];
+    pos->tran.y = axes[1];
+    pos->tran.z = axes[2];
+    pos->a = axes[3];
+    pos->b = axes[4];
+    pos->c = axes[5];
+    pos->u = axes[6];
+    pos->v = axes[7];
+    pos->w = axes[8];
+    return 0;
+}
+
+static int inverse(trt_transform *compute, const EmcPose *pos, double *joints)
+{
+    if (!trt_ready || !joints || !pos) return -1;
+    double axes[9] = {
+        pos->tran.x, pos->tran.y, pos->tran.z,
+        JA < 0 ? 0 : pos->a, JB < 0 ? 0 : pos->b, pos->c,
+        JU < 0 ? 0 : pos->u, JV < 0 ? 0 : pos->v, JW < 0 ? 0 : pos->w
+    };
+    transform(compute, axes);
+    EmcPose result = {
+        .tran = {axes[0], axes[1], axes[2]},
+        .a = axes[3], .b = axes[4], .c = axes[5],
+        .u = axes[6], .v = axes[7], .w = axes[8]
+    };
+    return position_to_mapped_joints(trtfuncs_max_joints, &result, joints);
+}
+
 int xyzacKinematicsForward(const double *joints,
                            EmcPose * pos,
                            const KINEMATICS_FORWARD_FLAGS * fflags,
                            KINEMATICS_INVERSE_FLAGS * iflags)
 {
-    double x_rot_point = *(haldata->x_rot_point);
-    double y_rot_point = *(haldata->y_rot_point);
-    double z_rot_point = *(haldata->z_rot_point);
-    double          dt = *(haldata->tool_offset);
-    double          dy = *(haldata->y_offset);
-    double          dz = *(haldata->z_offset);
-    double       a_rad = joints[JA]*TO_RAD;
-    double       c_rad = joints[JC]*TO_RAD;
-
-    dz = dz + dt;
-
-    pos->tran.x = + cos(c_rad)              * (joints[JX]      - x_rot_point)
-                  + sin(c_rad) * cos(a_rad) * (joints[JY] - dy - y_rot_point)
-                  + sin(c_rad) * sin(a_rad) * (joints[JZ] - dz - z_rot_point)
-                  + sin(c_rad) * dy
-                  + x_rot_point;
-
-    pos->tran.y = - sin(c_rad)              * (joints[JX]      - x_rot_point)
-                  + cos(c_rad) * cos(a_rad) * (joints[JY] - dy - y_rot_point)
-                  + cos(c_rad) * sin(a_rad) * (joints[JZ] - dz - z_rot_point)
-                  + cos(c_rad) * dy
-                  + y_rot_point;
-
-    pos->tran.z = + 0
-                  - sin(a_rad) * (joints[JY] - dy - y_rot_point)
-                  + cos(a_rad) * (joints[JZ] - dz - z_rot_point)
-                  + dz
-                  + z_rot_point;
-
-    pos->a = joints[JA];
-    pos->c = joints[JC];
-
-    // optional letters (specify with coordinates module parameter)
-    pos->b = (JB != -1)? joints[JB] : 0;
-    pos->u = (JU != -1)? joints[JU] : 0;
-    pos->v = (JV != -1)? joints[JV] : 0;
-    pos->w = (JW != -1)? joints[JW] : 0;
-
-    return 0;
-} // xyzacKinematicsForward()
+    return forward(trt_ac_forward, joints, pos);
+}
 
 int xyzacKinematicsInverse(const EmcPose * pos,
                            double *joints,
                            const KINEMATICS_INVERSE_FLAGS * iflags,
                            KINEMATICS_FORWARD_FLAGS * fflags)
 {
-    double x_rot_point = *(haldata->x_rot_point);
-    double y_rot_point = *(haldata->y_rot_point);
-    double z_rot_point = *(haldata->z_rot_point);
-    double         dy  = *(haldata->y_offset);
-    double         dz  = *(haldata->z_offset);
-    double         dt  = *(haldata->tool_offset);
-    double      a_rad  = pos->a*TO_RAD;
-    double      c_rad  = pos->c*TO_RAD;
-
-    EmcPose P; // computed position
-
-    dz = dz + dt;
-
-    P.tran.x   = + cos(c_rad)              * (pos->tran.x - x_rot_point)
-                 - sin(c_rad)              * (pos->tran.y - y_rot_point)
-                 + x_rot_point;
-
-    P.tran.y   = + sin(c_rad) * cos(a_rad) * (pos->tran.x - x_rot_point)
-                 + cos(c_rad) * cos(a_rad) * (pos->tran.y - y_rot_point)
-                 -              sin(a_rad) * (pos->tran.z - z_rot_point)
-                 -              cos(a_rad) * dy
-                 +              sin(a_rad) * dz
-                 + dy
-                 + y_rot_point;
-
-    P.tran.z   = + sin(c_rad) * sin(a_rad) * (pos->tran.x - x_rot_point)
-                 + cos(c_rad) * sin(a_rad) * (pos->tran.y - y_rot_point)
-                 +              cos(a_rad) * (pos->tran.z - z_rot_point)
-                 -              sin(a_rad) * dy
-                 -              cos(a_rad) * dz
-                 + dz
-                 + z_rot_point;
-
-
-    P.a        = pos->a;
-    P.c        = pos->c;
-
-    // optional letters (specify with coordinates module parameter)
-    P.b = (JB != -1)? pos->b : 0;
-    P.u = (JU != -1)? pos->u : 0;
-    P.v = (JV != -1)? pos->v : 0;
-    P.w = (JW != -1)? pos->w : 0;
-
-    // update joints with support for
-    // multiple-joints per-coordinate letter:
-    // based on computed position
-    position_to_mapped_joints(trtfuncs_max_joints,
-                              &P,
-                              joints);
-
-    return 0;
-} // xyzacKinematicsInverse()
+    return inverse(trt_ac_inverse, pos, joints);
+}
 
 int xyzbcKinematicsForward(const double *joints,
                            EmcPose * pos,
                            const KINEMATICS_FORWARD_FLAGS * fflags,
                            KINEMATICS_INVERSE_FLAGS * iflags)
 {
-    // Note: 'principal' joints are used
-    double x_rot_point = *(haldata->x_rot_point);
-    double y_rot_point = *(haldata->y_rot_point);
-    double z_rot_point = *(haldata->z_rot_point);
-    double          dx = *(haldata->x_offset);
-    double          dz = *(haldata->z_offset);
-    double          dt = *(haldata->tool_offset);
-                    dz = dz + dt;
-    double       b_rad = joints[JB]*TO_RAD;
-    double       c_rad = joints[JC]*TO_RAD;
-
-
-    pos->tran.x =   cos(c_rad) * cos(b_rad) * (joints[JX] - dx - x_rot_point)
-                  + sin(c_rad) *              (joints[JY]      - y_rot_point)
-                  - cos(c_rad) * sin(b_rad) * (joints[JZ] - dz - z_rot_point)
-                  + cos(c_rad) * dx
-                  + x_rot_point;
-
-    pos->tran.y = - sin(c_rad) * cos(b_rad) * (joints[JX] - dx - x_rot_point)
-                  + cos(c_rad) *              (joints[JY]      - y_rot_point)
-                  + sin(c_rad) * sin(b_rad) * (joints[JZ] - dz - z_rot_point)
-                  - sin(c_rad) * dx
-                  + y_rot_point;
-
-    pos->tran.z =   sin(b_rad) * (joints[JX] - dx - x_rot_point)
-                  + cos(b_rad) * (joints[JZ] - dz - z_rot_point)
-                  + dz
-                  + z_rot_point;
-
-    pos->b = joints[JB];
-    pos->c = joints[JC];
-
-    // optional letters (specify with coordinates module parameter)
-    pos->a = (JA != -1)? joints[JA] : 0;
-    pos->u = (JU != -1)? joints[JU] : 0;
-    pos->v = (JV != -1)? joints[JV] : 0;
-    pos->w = (JW != -1)? joints[JW] : 0;
-
-    return 0;
-} // xyzbcKinematicsForward()
+    return forward(trt_bc_forward, joints, pos);
+}
 
 int xyzbcKinematicsInverse(const EmcPose * pos,
                            double *joints,
                            const KINEMATICS_INVERSE_FLAGS * iflags,
                            KINEMATICS_FORWARD_FLAGS * fflags)
 {
-    double x_rot_point = *(haldata->x_rot_point);
-    double y_rot_point = *(haldata->y_rot_point);
-    double z_rot_point = *(haldata->z_rot_point);
-    double          dx = *(haldata->x_offset);
-    double          dz = *(haldata->z_offset);
-    double          dt = *(haldata->tool_offset);
-                    dz = dz + dt;
-    double       b_rad = pos->b*TO_RAD;
-    double       c_rad = pos->c*TO_RAD;
-    double         dpx = -cos(b_rad)*dx - sin(b_rad)*dz + dx;
-    double         dpz =  sin(b_rad)*dx - cos(b_rad)*dz + dz;
-
-    EmcPose P; // computed position
-
-    P.tran.x   = + cos(c_rad) * cos(b_rad) * (pos->tran.x - x_rot_point)
-                 - sin(c_rad) * cos(b_rad) * (pos->tran.y - y_rot_point)
-                 + sin(b_rad) *              (pos->tran.z - z_rot_point)
-                 + dpx
-                 + x_rot_point;
-
-    P.tran.y   = + sin(c_rad) * (pos->tran.x - x_rot_point)
-                 + cos(c_rad) * (pos->tran.y - y_rot_point)
-                 + y_rot_point;
-
-    P.tran.z   = - cos(c_rad) * sin(b_rad) * (pos->tran.x - x_rot_point)
-                 + sin(c_rad) * sin(b_rad) * (pos->tran.y - y_rot_point)
-                 + cos(b_rad) *              (pos->tran.z - z_rot_point)
-                 + dpz
-                 + z_rot_point;
-
-    P.b        = pos->b;
-    P.c        = pos->c;
-
-    // optional letters (specify with coordinates module parameter)
-    P.a = (JA != -1)? pos->a : 0;
-    P.u = (JU != -1)? pos->u : 0;
-    P.v = (JV != -1)? pos->v : 0;
-    P.w = (JW != -1)? pos->w : 0;
-
-    // update joints with support for
-    // multiple-joints per-coordinate letter:
-    // based on computed position
-    position_to_mapped_joints(trtfuncs_max_joints,
-                              &P,
-                              joints);
-
-    return 0;
-} // xyzbcKinematicsInverse()
+    return inverse(trt_bc_inverse, pos, joints);
+}

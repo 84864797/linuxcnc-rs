@@ -8,7 +8,7 @@
 | 运动控制 | 默认 USPACE motmod 的命令处理、关节指令、主轴控制和伺服输出计算由 Rust 执行，C 对接模块和 HAL 接口 | 离线对照、三轴回环和 AUTO 仿真已通过，实时最坏执行时间待测 |
 | 轨迹规划 | 已离线验证队列、插补、换段、抛物线混合、XYZ 过渡段自动入队、可选逐轴约束、短直线合并、有界前瞻、反向历史回退、主轴等待与同步、攻丝、同步 IO 和主循环 | Rust 队列、过渡参数、裁剪、插补、非同步段的单周期速度及抛物线混合速度计算已通过独立 tpmod 和无界面 G 代码仿真，待验证更多刀路及实时性 |
 | 回零 | [Rust 回零状态机](homing/src/lib.rs) 处理单关节、分组、同步、开关和索引、旋转轴解锁、取消和解除回零 | 15 种场景逐周期对照，另有同步顺序和解除回零单元测试 |
-| 运动学 | 正逆运动学插件仍由 C 提供 | 多轴同步和运动学切换 |
+| 运动学 | XYZAC、XYZBC 的正逆变换已接入 Rust，C 保留插件接口、HAL 和关节映射。其他插件仍由 C 提供 | 多轴同步和运动学切换 |
 | 解释器 | 预览桥增加批量接口，RS274NGC 语义仍由 C++ 实现 | 官方解释器测试、模态状态、宏、参数文件、刀补和重映射 |
 | 任务、IO、通信 | 待移植 task、iotask、tooldata、INI、NML | 状态机、命令序号、错误传播和 ABI |
 | RTAPI、HAL 和驱动 | 待移植实时层、组件、HostMot2、hm2_eth 等 | 线程周期、共享内存、引脚与参数、看门狗、断连 |
@@ -16,11 +16,12 @@
 
 ## USPACE 运动模块的实现边界
 
-默认构建把三个 Rust 内核分别链接进原有的动态模块。启动、HAL 引脚和 RTAPI 注册、共享内存布局、外部运动学调用、消息输出以及部分配置和状态读写仍使用 C。打包脚本检查三个模块均已安装。
+默认构建把 Rust 内核链接进原有的动态模块。启动、HAL 引脚和 RTAPI 注册、共享内存布局、外部运动学调用、消息输出以及部分配置和状态读写仍使用 C。打包脚本检查下列五个模块均已安装。
 
 - `motmod.so` 由 [setup.rs](motion/src/setup.rs) 安排启动顺序和插补周期，[dispatch.rs](motion/src/dispatch.rs) 处理命令路由、点动与回零互锁和主轴选择，[bounds.rs](motion/src/bounds.rs) 检查轴与关节终点。命令编号在 C 侧做编译期检查。
 - `tpmod_rust.so` 直接使用 Rust 的几何、速度、队列和周期计算。删除了原有 tc.c、blendmath.c、spherical_arc.c 和链接时的函数重定向。非有限的周期、速度、加速度和位置请求会被拒绝。
 - `homemod.so` 保留 0–25 的 HAL 状态编号。回零开关、索引、限位和同步组通过固定大小的关节数据交互。混合正负序号的同步组按序号绝对值匹配，避免后处理的正序号关节被错误清除同步标记。越界的关节号不会进入状态数组。
+- `xyzac-trt-kins.so` 和 `xyzbc-trt-kins.so` 共享 [TRT 正逆变换](kinematics/src/trt.rs)。参见[插件差分测试](../../docs/rust-migration/P1-01-trt-kinematics.md)。
 
 开发验证使用独立软件回环，覆盖 XYZ 回零、点动、限位、故障、G64、G33、G33.1、探针和外部偏置。非实时 POSIX 环境的最终联测中，用户态任务循环有两次超过 50 ms，最长约 81.4 ms。该结果不能用于推断实时伺服周期或实机性能。
 
@@ -28,7 +29,7 @@
 
 ## 运动计算的离线验证
 
-从仓库根目录运行，使用 rustup 管理的 Rust 1.100.1（Edition 2021）、Python 3 及 GCC。项目根目录的 `rust-toolchain` 固定版本，首次运行前执行 `rustup toolchain install 1.100.1 --profile minimal`。工作区默认测试 homing、motion 和 planner，PathView 图形库依赖 Linux GL。
+从仓库根目录运行，使用 rustup 管理的 Rust 1.100.1（Edition 2021）、Python 3 及 GCC。项目根目录的 `rust-toolchain` 固定版本，首次运行前执行 `rustup toolchain install 1.100.1 --profile minimal`。工作区默认测试 homing、motion、kinematics 和 planner，PathView 图形库依赖 Linux GL。
 
 ```sh
 cargo test --locked --offline --manifest-path src/Cargo.toml

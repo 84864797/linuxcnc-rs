@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
-members = ["pathview", "rust/homing", "rust/motion", "rust/planner"]
-default-members = ["rust/homing", "rust/motion", "rust/planner"]
+members = ["pathview", "rust/homing", "rust/kinematics", "rust/motion", "rust/planner"]
+default-members = ["rust/homing", "rust/kinematics", "rust/motion", "rust/planner"]
