@@ -1214,8 +1214,6 @@ pumakins-objs += $(USERKFUNCS)
 
 obj-m += 5axiskins.o
 5axiskins-objs := emc/kinematics/5axiskins.o
-5axiskins-objs += libnml/posemath/_posemath.o
-5axiskins-objs += libnml/posemath/sincos.o $(MATHSTUB)
 5axiskins-objs += emc/kinematics/kins_util.o
 5axiskins-objs += emc/kinematics/switchkins.o
 5axiskins-objs += $(USERKFUNCS)

@@ -56,33 +56,22 @@
 #include "motion.h"
 #include "hal.h"
 #include "rtapi.h"
-#include "rtapi_math.h"
 #include "rtapi_string.h"
 #include "rtapi_ctype.h"
 #include "kinematics.h"
-#include "posemath.h"
 #include "switchkins.h"
+
+// Keep the LinuxCNC ABI in C; the spherical pivot offset is computed in Rust.
+// C reads the HAL pin on every call and passes the value as the sole parameter.
+typedef void bridge5_transform(double axes[9], const double params[1]);
+extern bridge5_transform rust_bridge5_forward, rust_bridge5_inverse;
 
 struct haldata {
     hal_float_t *pivot_length;
 } *haldata;
 static int fiveaxis_max_joints;
-
-static PmCartesian s2r(double r, double t, double p) {
-    // s2r: spherical coordinates to cartesian coordinates
-    // r       = length of vector
-    // p=phi   = angle of vector wrt z axis
-    // t=theta = angle of vector projected onto xy plane
-    //           (projection length in xy plane is r*sin(p)
-    PmCartesian c;
-    t = TO_RAD*t; p = TO_RAD*p; // degrees to radians
-
-    c.x = r * sin(p) * cos(t);
-    c.y = r * sin(p) * sin(t);
-    c.z = r * cos(p);
-
-    return c;
-} //s2r()
+// switchkins may dispatch even if this setup callback failed.
+static int bridge_ready;
 
 // assignments of principal joints to axis letters:
 // (-1 means not defined (yet))
@@ -101,22 +90,25 @@ static int fiveaxis_KinematicsForward(const double *joints,
                                       const KINEMATICS_FORWARD_FLAGS * fflags,
                                       KINEMATICS_INVERSE_FLAGS * iflags)
 {
-    PmCartesian r = s2r(*(haldata->pivot_length) + joints[JW],
-                        joints[JC],
-                        180.0 - joints[JB]);
-
     // Note: 'principal' joints are used
-    pos->tran.x = joints[JX] + r.x;
-    pos->tran.y = joints[JY] + r.y;
-    pos->tran.z = joints[JZ] + *(haldata->pivot_length) + r.z;
-    pos->b      = joints[JB];
-    pos->c      = joints[JC];
-    pos->w      = joints[JW];
+    if (!bridge_ready || !joints || !pos) return -1;
+    double axes[9] = {
+        joints[JX], joints[JY], joints[JZ],
+        JA != -1 ? joints[JA] : 0, joints[JB], joints[JC],
+        JU != -1 ? joints[JU] : 0, JV != -1 ? joints[JV] : 0, joints[JW]
+    };
+    const double params[1] = { *haldata->pivot_length };
+    rust_bridge5_forward(axes, params);
 
-    // optional letters (specify with coordinates module parameter)
-    pos->a = (JA != -1)? joints[JA] : 0;
-    pos->u = (JU != -1)? joints[JU] : 0;
-    pos->v = (JV != -1)? joints[JV] : 0;
+    pos->tran.x = axes[0];
+    pos->tran.y = axes[1];
+    pos->tran.z = axes[2];
+    pos->a      = axes[3];
+    pos->b      = axes[4];
+    pos->c      = axes[5];
+    pos->u      = axes[6];
+    pos->v      = axes[7];
+    pos->w      = axes[8];
 
     return 0;
 } //fiveaxis_KinematicsForward()
@@ -126,23 +118,25 @@ static int fiveaxis_KinematicsInverse(const EmcPose * pos,
                                       const KINEMATICS_INVERSE_FLAGS * iflags,
                                       KINEMATICS_FORWARD_FLAGS * fflags)
 {
-    PmCartesian r = s2r(*(haldata->pivot_length) + pos->w,
-                        pos->c,
-                        180.0 - pos->b);
+    if (!bridge_ready || !joints || !pos) return -1;
+    double axes[9] = {
+        pos->tran.x, pos->tran.y, pos->tran.z,
+        JA != -1 ? pos->a : 0, pos->b, pos->c,
+        JU != -1 ? pos->u : 0, JV != -1 ? pos->v : 0, pos->w
+    };
+    const double params[1] = { *haldata->pivot_length };
+    rust_bridge5_inverse(axes, params);
 
     EmcPose P;  // computed position
-    P.tran.x = pos->tran.x - r.x;
-    P.tran.y = pos->tran.y - r.y;
-    P.tran.z = pos->tran.z - *(haldata->pivot_length) - r.z;
-
-    P.b = pos->b;
-    P.c = pos->c;
-    P.w = pos->w;
-
-    // optional letters (specify with coordinates module parameter)
-    P.a = (JA != -1)? pos->a : 0;
-    P.u = (JU != -1)? pos->u : 0;
-    P.v = (JV != -1)? pos->v : 0;
+    P.tran.x = axes[0];
+    P.tran.y = axes[1];
+    P.tran.z = axes[2];
+    P.a      = axes[3];
+    P.b      = axes[4];
+    P.c      = axes[5];
+    P.u      = axes[6];
+    P.v      = axes[7];
+    P.w      = axes[8];
 
     // update joints with support for
     // multiple-joints per-coordinate letter:
@@ -161,6 +155,7 @@ int fiveaxis_KinematicsSetup(const  int   comp_id,
     int i,jno;
     int axis_idx_for_jno[EMCMOT_MAX_JOINTS];
     int minjoints = strlen(kp->required_coordinates);
+    bridge_ready = 0;
     fiveaxis_max_joints = strlen(coordinates); // allow for dup coords
 
     if (fiveaxis_max_joints > kp->max_joints) {
@@ -207,10 +202,11 @@ int fiveaxis_KinematicsSetup(const  int   comp_id,
     }
 
     haldata = hal_malloc(sizeof(struct haldata));
+    if (!haldata) goto error;
 
     result = hal_pin_float_newf(HAL_IN,&(haldata->pivot_length),comp_id,
                                 "%s.pivot-length",kp->halprefix);
-    if(result < 0) goto error;
+    if (result < 0 || !haldata->pivot_length) goto error;
 
     *haldata->pivot_length = DEFAULT_PIVOT_LENGTH;
 
@@ -223,6 +219,7 @@ int fiveaxis_KinematicsSetup(const  int   comp_id,
                 kp->sparm?kp->sparm:"NOTSPECIFIED");
     rtapi_print("  default pivot-length = %.3f\n",*haldata->pivot_length);
 
+    bridge_ready = 1;
     return 0;
 
 error:

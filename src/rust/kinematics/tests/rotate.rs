@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use linuxcnc_kinematics::*;
 
-type AxesTransform = extern "C" fn(&mut [f64; 9]);
 
 #[test]
 fn zero_degrees_leaves_xy_untouched() {

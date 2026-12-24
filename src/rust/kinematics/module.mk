@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 KINEMATICS_RUST = rust/kinematics/src/lib.rs rust/kinematics/src/math.rs \
     rust/kinematics/src/trt.rs rust/kinematics/src/corexy.rs \
-    rust/kinematics/src/rotate.rs rust/kinematics/module.mk rust/toolchain.sh \
-    ../rust-toolchain
+    rust/kinematics/src/rotate.rs rust/kinematics/src/bridge5.rs \
+    rust/kinematics/module.mk rust/toolchain.sh ../rust-toolchain
 
 objects/kinematics_rust.o: $(KINEMATICS_RUST)
 	@mkdir -p $(dir $@)
@@ -11,7 +11,7 @@ objects/kinematics_rust.o: $(KINEMATICS_RUST)
 
 # Compile once. Only retain transforms referenced by each USPACE plugin.
 KINEMATICS_PLUGINS := ../rtlib/xyzac-trt-kins.so ../rtlib/xyzbc-trt-kins.so \
-    ../rtlib/corexykins.so ../rtlib/rotatekins.so
+    ../rtlib/corexykins.so ../rtlib/rotatekins.so ../rtlib/5axiskins.so
 $(KINEMATICS_PLUGINS): objects/kinematics_rust.o
 $(KINEMATICS_PLUGINS): private LDFLAGS += -Wl,--gc-sections
 # Split the two C adapters so the linker can drop the unused tilt axis.
@@ -36,3 +36,15 @@ check-axes: ../rtlib/corexykins.so ../rtlib/rotatekins.so
 	@set -e; for module in corexykins rotatekins; do \
 	    objects/check-axes "$(KINS_REFERENCE)/$$module.so" "../rtlib/$$module.so"; \
 	done
+
+.PHONY: check-bridge5
+check-bridge5: ../rtlib/5axiskins.so
+	@test -n "$(KINS_REFERENCE)" || { echo "Set KINS_REFERENCE to baseline rtlib directory"; exit 1; }
+	$(CC) -DRTAPI $(EXTRA_CFLAGS) -UNDEBUG -rdynamic rust/kinematics/tests/compare_bridge5.c -ldl -lm -o objects/check-bridge5
+	@objects/check-bridge5 "../rtlib/5axiskins.so" --fail-pin
+	@set -e; \
+	objects/check-bridge5 "$(KINS_REFERENCE)/5axiskins.so" "../rtlib/5axiskins.so" xyzbcw ""; \
+	objects/check-bridge5 "$(KINS_REFERENCE)/5axiskins.so" "../rtlib/5axiskins.so" ZYXBCW ""; \
+	objects/check-bridge5 "$(KINS_REFERENCE)/5axiskins.so" "../rtlib/5axiskins.so" xyzbcwy ""; \
+	objects/check-bridge5 "$(KINS_REFERENCE)/5axiskins.so" "../rtlib/5axiskins.so" xyzabcuvw ""; \
+	objects/check-bridge5 "$(KINS_REFERENCE)/5axiskins.so" "../rtlib/5axiskins.so" xyzbcw "identityfirst"
