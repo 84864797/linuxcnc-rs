@@ -27,6 +27,7 @@
 #include "emccfg.h"		// default values for globals
 
 #include "inihal.hh"
+#include "ini_config.hh"
 
 extern value_inihal_data old_inihal_data;
 /*
@@ -76,27 +77,8 @@ static int loadJoint(int joint, EmcIniFile *jointIniFile)
     const char *inistring;
     EmcJointType jointType;
     double units;
-    double backlash;
-    double offset;
-    double limit;
-    double home;
-    double search_vel;
-    double latch_vel;
-    double final_vel; // moving from OFFSET to HOME
-    bool use_index;
-    bool encoder_does_not_reset;
-    bool ignore_limits;
-    bool is_shared;
-    int sequence;
-    int volatile_home;
-    int locking_indexer;
-    int absolute_encoder;
-    int comp_file_type; //type for the compensation file. type==0 means nom, forw, rev. 
-    double maxVelocity;
-    double maxAcceleration;
-    double ferror;
-
-    // compose string to match, joint = 0 -> JOINT_0, etc.
+    if (joint < 0 || joint >= EMCMOT_MAX_JOINTS) return -1;
+    JointConfig cfg;
     snprintf(jointString, sizeof(jointString), "JOINT_%d", joint);
 
     jointIniFile->EnableExceptions(EmcIniFile::ERR_CONVERSION);
@@ -105,6 +87,7 @@ static int loadJoint(int joint, EmcIniFile *jointIniFile)
         // set joint type
         jointType = EMC_LINEAR;	// default
         jointIniFile->Find(&jointType, "TYPE", jointString);
+        if (rust_ini_joint(jointIniFile, jointString, read_ini_field, &cfg)) return -1;
         if (0 != emcJointSetType(joint, jointType)) {
             return -1;
         }
@@ -120,112 +103,63 @@ static int loadJoint(int joint, EmcIniFile *jointIniFile)
         }
 
         // set backlash
-        backlash = 0;	                // default
-        jointIniFile->Find(&backlash, "BACKLASH", jointString);
+        double backlash = cfg.backlash;
         if (0 != emcJointSetBacklash(joint, backlash)) {
             return -1;
         }
         old_inihal_data.joint_backlash[joint] = backlash;
 
         // set min position limit
-        limit = -1e99;	                // default
-        jointIniFile->Find(&limit, "MIN_LIMIT", jointString);
+        double limit = cfg.min_limit;
         if (0 != emcJointSetMinPositionLimit(joint, limit)) {
              return -1;
         }
         old_inihal_data.joint_min_limit[joint] = limit;
 
         // set max position limit
-        limit = 1e99;	                // default
-        jointIniFile->Find(&limit, "MAX_LIMIT", jointString);
+        limit = cfg.max_limit;
         if (0 != emcJointSetMaxPositionLimit(joint, limit)) {
             return -1;
         }
         old_inihal_data.joint_max_limit[joint] = limit;
 
         // set following error limit (at max speed)
-        ferror = 1;	                // default
-        jointIniFile->Find(&ferror, "FERROR", jointString);
+        double ferror = cfg.ferror;
         if (0 != emcJointSetFerror(joint, ferror)) {
              return -1;
         }
         old_inihal_data.joint_ferror[joint] = ferror;
 
         // do MIN_FERROR, if it's there. If not, use value of maxFerror above
-        jointIniFile->Find(&ferror, "MIN_FERROR", jointString);
+        ferror = cfg.min_ferror;
         if (0 != emcJointSetMinFerror(joint, ferror)) {
             return -1;
         }
         old_inihal_data.joint_min_ferror[joint] = ferror;
 
         // set homing paramsters
-        home = 0;	                // default
-        jointIniFile->Find(&home, "HOME", jointString);
-        old_inihal_data.joint_home[joint] = home;
-
-        offset = 0;	                // default
-        jointIniFile->Find(&offset, "HOME_OFFSET", jointString);
-        old_inihal_data.joint_home_offset[joint] = offset;
-
-        search_vel = 0;	                // default
-        jointIniFile->Find(&search_vel, "HOME_SEARCH_VEL", jointString);
-        latch_vel = 0;	                // default
-        jointIniFile->Find(&latch_vel, "HOME_LATCH_VEL", jointString);
-        final_vel = -1;	                // default (rapid)
-        jointIniFile->Find(&final_vel, "HOME_FINAL_VEL", jointString);
-        is_shared = false;	        // default
-        jointIniFile->Find(&is_shared, "HOME_IS_SHARED", jointString);
-        use_index = false;	        // default
-        jointIniFile->Find(&use_index, "HOME_USE_INDEX", jointString);
-        encoder_does_not_reset = false;	// default
-        jointIniFile->Find(&encoder_does_not_reset, "HOME_INDEX_NO_ENCODER_RESET", jointString);
-        ignore_limits = false;	        // default
-        jointIniFile->Find(&ignore_limits, "HOME_IGNORE_LIMITS", jointString);
-
-        sequence = 999;// default: use unrealizable and positive sequence no.
-                       // so that joints with unspecified HOME_SEQUENCE=
-                       // will not be homed in home-all
-        jointIniFile->Find(&sequence, "HOME_SEQUENCE", jointString);
-        old_inihal_data.joint_home_sequence[joint] = sequence;
-
-        volatile_home = 0;	        // default
-        jointIniFile->Find(&volatile_home, "VOLATILE_HOME", jointString);
-        locking_indexer = false;
-        jointIniFile->Find(&locking_indexer, "LOCKING_INDEXER", jointString);
-        absolute_encoder = false;
-        jointIniFile->Find(&absolute_encoder, "HOME_ABSOLUTE_ENCODER", jointString);
-        // issue NML message to set all params
-        if (0 != emcJointSetHomingParams(joint, home, offset
-                                        ,final_vel, search_vel, latch_vel
-                                        ,(int)use_index
-                                        ,(int)encoder_does_not_reset
-                                        ,(int)ignore_limits
-                                        ,(int)is_shared
-                                        ,sequence
-                                        ,volatile_home
-                                        ,locking_indexer
-                                        ,absolute_encoder
-                                        )) {
+        old_inihal_data.joint_home[joint] = cfg.home;
+        old_inihal_data.joint_home_offset[joint] = cfg.offset;
+        old_inihal_data.joint_home_sequence[joint] = cfg.sequence;
+        if (emcJointSetHomingParams(joint, cfg.home, cfg.offset,
+                cfg.final_vel, cfg.search_vel, cfg.latch_vel, cfg.use_index,
+                cfg.encoder_does_not_reset, cfg.ignore_limits, cfg.is_shared,
+                cfg.sequence, cfg.volatile_home, cfg.locking_indexer, cfg.absolute_encoder))
             return -1;
-        }
 
-        // set maximum velocity
-        maxVelocity = DEFAULT_JOINT_MAX_VELOCITY;
-        jointIniFile->Find(&maxVelocity, "MAX_VELOCITY", jointString);
+        const double maxVelocity = cfg.velocity;
         if (0 != emcJointSetMaxVelocity(joint, maxVelocity)) {
             return -1;
         }
         old_inihal_data.joint_max_velocity[joint] = maxVelocity;
 
-        maxAcceleration = DEFAULT_JOINT_MAX_ACCELERATION;
-        jointIniFile->Find(&maxAcceleration, "MAX_ACCELERATION", jointString);
+        double maxAcceleration = cfg.acceleration;
         if (0 != emcJointSetMaxAcceleration(joint, maxAcceleration)) {
             return -1;
         }
         old_inihal_data.joint_max_acceleration[joint] = maxAcceleration;
 
-        comp_file_type = 0;             // default
-        jointIniFile->Find(&comp_file_type, "COMP_FILE_TYPE", jointString);
+        const int comp_file_type = cfg.comp_file_type;
         if (NULL != (inistring = jointIniFile->Find("COMP_FILE", jointString))) {
             if (0 != emcJointLoadComp(joint, inistring, comp_file_type)) {
                 return -1;

@@ -14,6 +14,8 @@
 ********************************************************************/
 
 #include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
 #include <rtapi_string.h>	// rtapi_strlcpy()
 #include <sys/stat.h>		// struct stat
 #include <unistd.h>		// stat()
@@ -34,6 +36,7 @@
 #include "python_plugin.hh"
 #include "taskclass.hh"
 #include "motion.h"
+#include "task_rust.h"
 
 #define USER_DEFINED_FUNCTION_MAX_DIRS 5
 #define MAX_M_DIRS (USER_DEFINED_FUNCTION_MAX_DIRS+1)
@@ -45,6 +48,115 @@ static int mdiOrAuto = EMC_TASK_MODE_AUTO;
 InterpBase *pinterp=0;
 #define interp (*pinterp)
 setup_pointer _is = 0; // helper for gdb hardware watchpoints FIXME
+
+/* Rust task mode/state machine bridge (rust/task/src/lib.rs) */
+extern "C" {
+static int cb_ctl_jogging_is_active(void) { return jogging_is_active() ? 1 : 0; }
+static int cb_ctl_all_homed(void) { return all_homed(); }
+static void cb_ctl_operator_error_text(const char *msg) { (void)emcOperatorError(0, "%s", msg); }
+static int cb_ctl_traj_set_mode(int mode) { return emcTrajSetMode(mode); }
+static int cb_ctl_plan_synch(void) { return emcTaskPlanSynch(); }
+static int cb_ctl_motion_abort(void) { return emcMotionAbort(); }
+static int cb_ctl_spindle_abort(int s) { return emcSpindleAbort(s); }
+static int cb_ctl_joint_disable(int j) { return emcJointDisable(j); }
+static int cb_ctl_traj_disable(void) { return emcTrajDisable(); }
+static int cb_ctl_io_abort(int reason) { return emcIoAbort(reason); }
+static int cb_ctl_lube_off(void) { return emcLubeOff(); }
+static int cb_ctl_joint_unhome(int j) { return emcJointUnhome(j); }
+static void cb_ctl_abort_cleanup(int reason) { (void)emcAbortCleanup(reason); }
+static int cb_ctl_traj_enable(void) { return emcTrajEnable(); }
+static int cb_ctl_joint_enable(int j) { return emcJointEnable(j); }
+static int cb_ctl_lube_on(void) { return emcLubeOn(); }
+static int cb_ctl_aux_estop_off(void) { return emcAuxEstopOff(); }
+static int cb_ctl_aux_estop_on(void) { return emcAuxEstopOn(); }
+static int cb_ctl_plan_close(void) { return emcTaskPlanClose(); }
+static int cb_ctl_plan_reset(void) { return emcTaskPlanReset(); }
+static void cb_ctl_interp_list_clear(void) { interp_list.clear(); }
+static void cb_ctl_queue_synch(void) {
+    EMC_TASK_PLAN_SYNCH taskPlanSynchCmd;
+    emcTaskQueueCommand(&taskPlanSynchCmd);
+}
+static int cb_ctl_restore_from_tag(const void *tag) {
+    return pinterp->restore_from_tag(*(const StateTag *)tag);
+}
+static void cb_ctl_interp_file(char *dst) {
+    char buf[LINELEN];
+    snprintf(dst, LINELEN, "%s", interp.file(buf, LINELEN));
+}
+static int cb_ctl_interp_active_modes(int *g, int *m, double *s, const void *tag) {
+    return interp.active_modes(g, m, s, *(const StateTag *)tag);
+}
+static void cb_ctl_interp_active_g_codes(int *g) { interp.active_g_codes(g); }
+static void cb_ctl_interp_active_m_codes(int *m) { interp.active_m_codes(m); }
+static void cb_ctl_interp_active_settings(double *s) { interp.active_settings(s); }
+static int cb_ctl_optional_stop(void) { return GET_OPTIONAL_PROGRAM_STOP() ? 1 : 0; }
+static int cb_ctl_block_delete(void) { return GET_BLOCK_DELETE() ? 1 : 0; }
+}
+
+static struct task_rust_ctl_env task_ctl_env;
+
+static void task_ctl_env_fill(EMC_TASK_STAT *stat)
+{
+    memset(&task_ctl_env, 0, sizeof task_ctl_env);
+    task_ctl_env.mdi_or_auto = &mdiOrAuto;
+    task_ctl_env.task_mode = (int *)&stat->mode;
+    task_ctl_env.task_state = (int *)&stat->state;
+    task_ctl_env.task_interp_state = (int *)&stat->interpState;
+    task_ctl_env.task_exec_state = (int *)&stat->execState;
+    task_ctl_env.task_paused = &stat->task_paused;
+    task_ctl_env.task_motion_line = &stat->motionLine;
+    task_ctl_env.task_read_line = &stat->readLine;
+    task_ctl_env.task_command = stat->command;
+    task_ctl_env.task_call_level = &stat->callLevel;
+    task_ctl_env.task_file = stat->file;
+    task_ctl_env.task_active_gcodes = &stat->activeGCodes[0];
+    task_ctl_env.task_active_mcodes = &stat->activeMCodes[0];
+    task_ctl_env.task_active_settings = &stat->activeSettings[0];
+    task_ctl_env.task_optional_stop = &stat->optional_stop_state;
+    task_ctl_env.task_block_delete = &stat->block_delete_state;
+    task_ctl_env.task_heartbeat = (int *)&stat->heartbeat;
+    task_ctl_env.motion_mode = (int *)&emcStatus->motion.traj.mode;
+    task_ctl_env.motion_enabled = &emcStatus->motion.traj.enabled;
+    task_ctl_env.motion_spindles = &emcStatus->motion.traj.spindles;
+    task_ctl_env.motion_joints = &emcStatus->motion.traj.joints;
+    task_ctl_env.motion_id = &emcStatus->motion.traj.id;
+    task_ctl_env.motion_tag = (void *)&emcStatus->motion.traj.tag;
+    task_ctl_env.io_estop = &emcStatus->io.aux.estop;
+    task_ctl_env.emc_task_command = (void **)&emcTaskCommand;
+    task_ctl_env.stepping = &stepping;
+    task_ctl_env.stepping_wait = &steppingWait;
+    task_ctl_env.jogging_is_active = cb_ctl_jogging_is_active;
+    task_ctl_env.all_homed = cb_ctl_all_homed;
+    task_ctl_env.operator_error_text = cb_ctl_operator_error_text;
+    task_ctl_env.traj_set_mode = cb_ctl_traj_set_mode;
+    task_ctl_env.plan_synch = cb_ctl_plan_synch;
+    task_ctl_env.motion_abort = cb_ctl_motion_abort;
+    task_ctl_env.spindle_abort = cb_ctl_spindle_abort;
+    task_ctl_env.joint_disable = cb_ctl_joint_disable;
+    task_ctl_env.traj_disable = cb_ctl_traj_disable;
+    task_ctl_env.io_abort = cb_ctl_io_abort;
+    task_ctl_env.lube_off = cb_ctl_lube_off;
+    task_ctl_env.joint_unhome = cb_ctl_joint_unhome;
+    task_ctl_env.abort_cleanup = cb_ctl_abort_cleanup;
+    task_ctl_env.traj_enable = cb_ctl_traj_enable;
+    task_ctl_env.joint_enable = cb_ctl_joint_enable;
+    task_ctl_env.lube_on = cb_ctl_lube_on;
+    task_ctl_env.aux_estop_off = cb_ctl_aux_estop_off;
+    task_ctl_env.aux_estop_on = cb_ctl_aux_estop_on;
+    task_ctl_env.plan_close = cb_ctl_plan_close;
+    task_ctl_env.plan_reset = cb_ctl_plan_reset;
+    task_ctl_env.interp_list_clear = cb_ctl_interp_list_clear;
+    task_ctl_env.queue_synch = cb_ctl_queue_synch;
+    task_ctl_env.restore_from_tag = cb_ctl_restore_from_tag;
+    task_ctl_env.interp_file = cb_ctl_interp_file;
+    task_ctl_env.interp_active_modes = cb_ctl_interp_active_modes;
+    task_ctl_env.interp_active_g_codes = cb_ctl_interp_active_g_codes;
+    task_ctl_env.interp_active_m_codes = cb_ctl_interp_active_m_codes;
+    task_ctl_env.interp_active_settings = cb_ctl_interp_active_settings;
+    task_ctl_env.optional_stop = cb_ctl_optional_stop;
+    task_ctl_env.block_delete = cb_ctl_block_delete;
+}
+
 
 
 // Print error messages thrown by interpreter
@@ -214,222 +326,52 @@ int emcTaskHalt()
 
 int emcTaskStateRestore()
 {
-    int res = 0;
-    // Do NOT restore on MDI command
-    if (emcStatus->task.mode == EMC_TASK_MODE_AUTO) {
-        // Validity of state tag checked within restore function
-        res = pinterp->restore_from_tag(emcStatus->motion.traj.tag);
-    }
-    return res;
+    task_ctl_env_fill(&emcStatus->task);
+    return rust_task_state_restore(&task_ctl_env);
 }
 
 int emcTaskAbort()
 {
-    emcMotionAbort();
-
-    // clear out the pending command
-    emcTaskCommand = 0;
-    interp_list.clear();
-
-    // clear out the interpreter state
-    emcStatus->task.interpState = EMC_TASK_INTERP_IDLE;
-    emcStatus->task.execState = EMC_TASK_EXEC_DONE;
-    emcStatus->task.task_paused = 0;
-    emcStatus->task.motionLine = 0;
-    emcStatus->task.readLine = 0;
-    emcStatus->task.command[0] = 0;
-    emcStatus->task.callLevel = 0;
-
-    stepping = 0;
-    steppingWait = 0;
-
-    // now queue up command to resynch interpreter
-    EMC_TASK_PLAN_SYNCH taskPlanSynchCmd;
-    emcTaskQueueCommand(&taskPlanSynchCmd);
-
-    // without emcTaskPlanClose(), a new run command resumes at
-    // aborted line-- feature that may be considered later
-    {
-	int was_open = taskplanopen;
-	emcTaskPlanClose();
-        emcTaskPlanReset();  // Flush any unflushed segments
-	if (emc_debug & EMC_DEBUG_INTERP && was_open) {
-	    rcs_print("emcTaskPlanClose() called at %s:%d\n", __FILE__,
-		      __LINE__);
-	}
-    }
-
-    return 0;
+    task_ctl_env_fill(&emcStatus->task);
+    return rust_task_abort(&task_ctl_env);
 }
 
 int emcTaskSetMode(int mode)
 {
-    int retval = 0;
-
-    if (jogging_is_active()) {
-        emcOperatorError(0, "Ignoring task mode change while jogging");
-        return 0;
-    }
-
-    switch (mode) {
-    case EMC_TASK_MODE_MANUAL:
-	// go to manual mode
-        if (all_homed()) {
-            emcTrajSetMode(EMC_TRAJ_MODE_TELEOP);
-        } else {
-            emcTrajSetMode(EMC_TRAJ_MODE_FREE);
-        }
-	mdiOrAuto = EMC_TASK_MODE_AUTO;	// we'll default back to here
-	break;
-
-    case EMC_TASK_MODE_MDI:
-	// go to mdi mode
-	emcTrajSetMode(EMC_TRAJ_MODE_COORD);
-	emcTaskAbort();
-	emcTaskPlanSynch();
-	mdiOrAuto = EMC_TASK_MODE_MDI;
-	break;
-
-    case EMC_TASK_MODE_AUTO:
-	// go to auto mode
-	emcTrajSetMode(EMC_TRAJ_MODE_COORD);
-	emcTaskAbort();
-	emcTaskPlanSynch();
-	mdiOrAuto = EMC_TASK_MODE_AUTO;
-	break;
-
-    default:
-	retval = -1;
-	break;
-    }
-
-    return retval;
+    task_ctl_env_fill(&emcStatus->task);
+    return rust_task_set_mode(&task_ctl_env, mode);
 }
 
 int emcTaskSetState(int state)
 {
-    int t;
-    int retval = 0;
-
-    switch (state) {
-    case EMC_TASK_STATE_OFF:
-        emcMotionAbort();
-	// turn the machine servos off-- go into READY state
-    for (t = 0; t < emcStatus->motion.traj.spindles; t++)  emcSpindleAbort(t);
-	for (t = 0; t < emcStatus->motion.traj.joints; t++) {
-	    emcJointDisable(t);
-	}
-	emcTrajDisable();
-	emcIoAbort(EMC_ABORT_TASK_STATE_OFF);
-	emcLubeOff();
-	emcTaskAbort();
-    emcJointUnhome(-2); // only those joints which are volatile_home
-	emcAbortCleanup(EMC_ABORT_TASK_STATE_OFF);
-	emcTaskPlanSynch();
-	break;
-
-    case EMC_TASK_STATE_ON:
-	// turn the machine servos on
-	emcTrajEnable();
-	for (t = 0; t < emcStatus->motion.traj.joints; t++){
-		emcJointEnable(t);
-	}
-	emcLubeOn();
-	break;
-
-    case EMC_TASK_STATE_ESTOP_RESET:
-	// reset the estop
-	emcAuxEstopOff();
-	emcLubeOff();
-	emcTaskAbort();
-        emcIoAbort(EMC_ABORT_TASK_STATE_ESTOP_RESET);
-    for (t = 0; t < emcStatus->motion.traj.spindles; t++) emcSpindleAbort(t);
-	emcAbortCleanup(EMC_ABORT_TASK_STATE_ESTOP_RESET);
-	emcTaskPlanSynch();
-	break;
-
-    case EMC_TASK_STATE_ESTOP:
-        emcMotionAbort();
-	for (t = 0; t < emcStatus->motion.traj.spindles; t++) emcSpindleAbort(t);
-	// go into estop-- do both IO estop and machine servos off
-	emcAuxEstopOn();
-	for (t = 0; t < emcStatus->motion.traj.joints; t++) {
-	    emcJointDisable(t);
-	}
-	emcTrajDisable();
-	emcLubeOff();
-	emcTaskAbort();
-        emcIoAbort(EMC_ABORT_TASK_STATE_ESTOP);
-	for (t = 0; t < emcStatus->motion.traj.spindles; t++) emcSpindleAbort(t);
-        emcJointUnhome(-2); // only those joints which are volatile_home
-	emcAbortCleanup(EMC_ABORT_TASK_STATE_ESTOP);
-	emcTaskPlanSynch();
-	break;
-
-    default:
-	retval = -1;
-	break;
-    }
-
-    return retval;
+    task_ctl_env_fill(&emcStatus->task);
+    return rust_task_set_state(&task_ctl_env, state);
 }
 
 // WM access functions
 
-/*
-  determineMode()
-
-  Looks at mode of subsystems, and returns associated mode
-
-  Depends on traj mode, and mdiOrAuto flag
-
-  traj mode   mdiOrAuto     task mode
-  ---------   ---------     ---------
-  FREE        XXX           MANUAL
-  TELEOP      XXX           MANUAL
-  COORD       MDI           MDI
-  COORD       AUTO          AUTO
-  */
-static int determineMode()
-{
-    if (emcStatus->motion.traj.mode == EMC_TRAJ_MODE_FREE) {
-        return EMC_TASK_MODE_MANUAL;
-    }
-    if (emcStatus->motion.traj.mode == EMC_TRAJ_MODE_TELEOP) {
-        return EMC_TASK_MODE_MANUAL;
-    }
-    // for EMC_TRAJ_MODE_COORD
-    return mdiOrAuto;
-}
-
-/*
-  determineState()
-
-  Looks at state of subsystems, and returns associated state
-
-  Depends on traj enabled, io estop, and desired task state
-
-  traj enabled   io estop      state
-  ------------   --------      -----
-  DISABLED       ESTOP         ESTOP
-  ENABLED        ESTOP         ESTOP
-  DISABLED       OUT OF ESTOP  ESTOP_RESET
-  ENABLED        OUT OF ESTOP  ON
-  */
-static int determineState()
-{
-    if (emcStatus->io.aux.estop) {
-	return EMC_TASK_STATE_ESTOP;
-    }
-
-    if (!emcStatus->motion.traj.enabled) {
-	return EMC_TASK_STATE_ESTOP_RESET;
-    }
-
-    return EMC_TASK_STATE_ON;
-}
-
 static int waitFlag = 0;
+
+/* Rust interpreter/plan adapters (rust/task/src/lib.rs) */
+extern "C" {
+static void cb_interp_print_error(int retval) { print_interp_error(retval); }
+}
+
+static struct task_rust_interp_env task_interp_env;
+
+static void task_interp_env_fill(void)
+{
+    memset(&task_interp_env, 0, sizeof task_interp_env);
+    task_interp_env.plan_wait = &waitFlag;
+    task_interp_env.taskplanopen = &taskplanopen;
+    task_interp_env.task_motion_line = &emcStatus->task.motionLine;
+    task_interp_env.task_current_line = &emcStatus->task.currentLine;
+    task_interp_env.task_read_line = &emcStatus->task.readLine;
+    task_interp_env.task_file = emcStatus->task.file;
+    task_interp_env.motion_inpos = &emcStatus->motion.traj.inpos;
+    task_interp_env.print_interp_error = cb_interp_print_error;
+}
+
 
 int emcTaskPlanInit()
 {
@@ -483,269 +425,120 @@ int emcTaskPlanInit()
 
 int emcTaskPlanSetWait()
 {
-    waitFlag = 1;
-
-    if (emc_debug & EMC_DEBUG_INTERP) {
-        rcs_print("emcTaskPlanSetWait() called\n");
-    }
-
-    return 0;
+    task_interp_env_fill();
+    return rust_task_plan_set_wait(&task_interp_env);
 }
 
 int emcTaskPlanIsWait()
 {
-    return waitFlag;
+    task_interp_env_fill();
+    return rust_task_plan_is_wait(&task_interp_env);
 }
 
 int emcTaskPlanClearWait()
 {
-    waitFlag = 0;
-
-    if (emc_debug & EMC_DEBUG_INTERP) {
-        rcs_print("emcTaskPlanClearWait() called\n");
-    }
-
-    return 0;
+    task_interp_env_fill();
+    return rust_task_plan_clear_wait(&task_interp_env);
 }
 
 int emcTaskPlanSetOptionalStop(bool state)
 {
-    SET_OPTIONAL_PROGRAM_STOP(state);
-    return 0;
+    task_interp_env_fill();
+    return rust_task_plan_set_optional_stop(&task_interp_env, state ? 1 : 0);
 }
 
 int emcTaskPlanSetBlockDelete(bool state)
 {
-    SET_BLOCK_DELETE(state);
-    return 0;
+    task_interp_env_fill();
+    return rust_task_plan_set_block_delete(&task_interp_env, state ? 1 : 0);
 }
-
 
 int emcTaskPlanSynch()
 {
-    int retval = interp.synch();
-    if (retval == INTERP_ERROR) {
-        emcTaskAbort();
-    }
-
-    if (emc_debug & EMC_DEBUG_INTERP) {
-        rcs_print("emcTaskPlanSynch() returned %d\n", retval);
-    }
-
-    return retval;
+    task_interp_env_fill();
+    const int result = rust_task_plan_synch(&task_interp_env);
+    if (emc_debug & EMC_DEBUG_INTERP) rcs_print("%s returned %d\n", __func__, result);
+    return result;
 }
 
 void emcTaskPlanExit()
 {
-    if (pinterp != NULL) {
-        interp.exit();
-    }
+    task_interp_env_fill();
+    rust_task_plan_exit(&task_interp_env);
 }
 
 int emcTaskPlanOpen(const char *file)
 {
-    if (emcStatus != 0) {
-	emcStatus->task.motionLine = 0;
-	emcStatus->task.currentLine = 0;
-	emcStatus->task.readLine = 0;
-    }
-
-    int retval = interp.open(file);
-    if (retval > INTERP_MIN_ERROR) {
-	print_interp_error(retval);
-	return retval;
-    }
-    taskplanopen = 1;
-
-    if (emc_debug & EMC_DEBUG_INTERP) {
-        rcs_print("emcTaskPlanOpen(%s) returned %d\n", file, retval);
-    }
-
-    return retval;
+    task_interp_env_fill();
+    const int result = rust_task_plan_open(&task_interp_env, file);
+    if (emc_debug & EMC_DEBUG_INTERP) rcs_print("%s returned %d\n", __func__, result);
+    return result;
 }
-
 
 int emcTaskPlanRead()
 {
-    int retval = interp.read();
-    if (retval == INTERP_FILE_NOT_OPEN) {
-	if (emcStatus->task.file[0] != 0) {
-	    retval = interp.open(emcStatus->task.file);
-	    if (retval > INTERP_MIN_ERROR) {
-		print_interp_error(retval);
-	    }
-	    retval = interp.read();
-	}
-    }
-    if (retval > INTERP_MIN_ERROR) {
-	print_interp_error(retval);
-    }
-    
-    if (emc_debug & EMC_DEBUG_INTERP) {
-        rcs_print("emcTaskPlanRead() returned %d\n", retval);
-    }
-    
-    return retval;
+    task_interp_env_fill();
+    return rust_task_plan_read(&task_interp_env);
 }
 
 int emcTaskPlanExecute(const char *command)
 {
-    int inpos = emcStatus->motion.traj.inpos;	// 1 if in position, 0 if not.
-
-    if (command != 0) {		// Command is 0 if in AUTO mode, non-null if in MDI mode.
-	// Don't sync if not in position.
-	if ((*command != 0) && (inpos)) {
-	    interp.synch();
-	}
-    }
-    int retval = interp.execute(command);
-    if (retval > INTERP_MIN_ERROR) {
-	print_interp_error(retval);
-    }
-    if(command != 0) {
-	FINISH();
-    }
-
-    if (emc_debug & EMC_DEBUG_INTERP) {
-        rcs_print("emcTaskPlanExecute(0) return %d\n", retval);
-    }
-
-    return retval;
+    task_interp_env_fill();
+    const int result = rust_task_plan_execute(&task_interp_env, command);
+    if (emc_debug & EMC_DEBUG_INTERP) rcs_print("%s returned %d\n", __func__, result);
+    return result;
 }
 
 int emcTaskPlanExecute(const char *command, int line_number)
 {
-    int retval = interp.execute(command, line_number);
-    if (retval > INTERP_MIN_ERROR) {
-	print_interp_error(retval);
-    }
-    if(command != 0) { // this means MDI
-	FINISH();
-    }
-
-    if (emc_debug & EMC_DEBUG_INTERP) {
-        rcs_print("emcTaskPlanExecute(%s) returned %d\n", command, retval);
-    }
-
-    return retval;
+    task_interp_env_fill();
+    const int result = rust_task_plan_execute_line(&task_interp_env, command, line_number);
+    if (emc_debug & EMC_DEBUG_INTERP) rcs_print("%s returned %d\n", __func__, result);
+    return result;
 }
 
 int emcTaskPlanClose()
 {
-    int retval = interp.close();
-    if (retval > INTERP_MIN_ERROR) {
-	print_interp_error(retval);
-    }
-
-    taskplanopen = 0;
-    return retval;
+    task_interp_env_fill();
+    const int result = rust_task_plan_close(&task_interp_env);
+    if (emc_debug & EMC_DEBUG_INTERP) rcs_print("%s returned %d\n", __func__, result);
+    return result;
 }
 
 int emcTaskPlanReset()
 {
-    int retval = interp.reset();
-    if (retval > INTERP_MIN_ERROR) {
-	print_interp_error(retval);
-    }
-
-    return retval;
+    task_interp_env_fill();
+    const int result = rust_task_plan_reset(&task_interp_env);
+    if (emc_debug & EMC_DEBUG_INTERP) rcs_print("%s returned %d\n", __func__, result);
+    return result;
 }
 
 int emcTaskPlanLine()
 {
-    int retval = interp.line();
-    
-    if (emc_debug & EMC_DEBUG_INTERP) {
-        rcs_print("emcTaskPlanLine() returned %d\n", retval);
-    }
-
-    return retval;
+    task_interp_env_fill();
+    return rust_task_plan_line(&task_interp_env);
 }
 
 int emcTaskPlanLevel()
 {
-    int retval = interp.call_level();
-
-    if (emc_debug & EMC_DEBUG_INTERP) {
-        rcs_print("emcTaskPlanLevel() returned %d\n", retval);
-    }
-
-    return retval;
+    task_interp_env_fill();
+    return rust_task_plan_level(&task_interp_env);
 }
 
 int emcTaskPlanCommand(char *cmd)
 {
-    char buf[LINELEN];
-
-    strcpy(cmd, interp.command(buf, LINELEN));
-
-    if (emc_debug & EMC_DEBUG_INTERP) {
-        rcs_print("emcTaskPlanCommand(%s) called. (line_number=%d)\n",
-          cmd, emcStatus->task.readLine);
-    }
-
-    return 0;
+    task_interp_env_fill();
+    return rust_task_plan_command(&task_interp_env, cmd);
 }
 
 int emcTaskUpdate(EMC_TASK_STAT * stat)
 {
-    stat->mode = (enum EMC_TASK_MODE_ENUM) determineMode();
-    int oldstate = stat->state;
-    stat->state = (enum EMC_TASK_STATE_ENUM) determineState();
-
-    if(oldstate == EMC_TASK_STATE_ON && oldstate != stat->state) {
-	emcTaskAbort();
-    for (int s = 0; s < emcStatus->motion.traj.spindles; s++) emcSpindleAbort(s);
-        emcIoAbort(EMC_ABORT_TASK_STATE_NOT_ON);
-	emcAbortCleanup(EMC_ABORT_TASK_STATE_NOT_ON);
-    }
-
-    // execState set in main
-    // interpState set in main
-    if (emcStatus->motion.traj.id > 0) {
-	stat->motionLine = emcStatus->motion.traj.id;
-    }
-    // currentLine set in main
-    // readLine set in main
-
-    char buf[LINELEN];
-    rtapi_strxcpy(stat->file, interp.file(buf, LINELEN));
-    // command set in main
-
-    // update active G and M codes
-    // Start by assuming that we can't unpack a state tag from motion
-    int res_state = INTERP_ERROR;
-    if (emcStatus->task.interpState != EMC_TASK_INTERP_IDLE) {
-        res_state = interp.active_modes(&stat->activeGCodes[0],
-					&stat->activeMCodes[0],
-					&stat->activeSettings[0],
-					emcStatus->motion.traj.tag);
-    } 
-    // If we get an error from trying to unpack from the motion state, always
-    // use interp's internal state, so the active state is never out of date
-    if (emcStatus->task.mode != EMC_TASK_MODE_AUTO ||
-	res_state == INTERP_ERROR) {
-        interp.active_g_codes(&stat->activeGCodes[0]);
-        interp.active_m_codes(&stat->activeMCodes[0]);
-        interp.active_settings(&stat->activeSettings[0]);
-    }
-
-    //update state of optional stop
-    stat->optional_stop_state = GET_OPTIONAL_PROGRAM_STOP();
-    
-    //update state of block delete
-    stat->block_delete_state = GET_BLOCK_DELETE();
-    
-    stat->heartbeat++;
-
-    return 0;
+    task_ctl_env_fill(stat);
+    return rust_task_update_state(&task_ctl_env);
 }
 
 int emcAbortCleanup(int reason, const char *message)
 {
-    int status = interp.on_abort(reason,message);
-    if (status > INTERP_MIN_ERROR)
-	print_interp_error(status);
-    return status;
+    task_interp_env_fill();
+    return rust_task_abort_cleanup(&task_interp_env, reason, message);
 }
-

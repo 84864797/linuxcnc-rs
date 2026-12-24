@@ -25,6 +25,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 #include "hal.h"
 #include "rtapi.h"
 #include "inihal.hh"
+#include "ini_config.hh"
 #include "iniaxis.hh"
 #include "inispindle.hh"
 
@@ -35,20 +36,9 @@ extern value_inihal_data old_inihal_data;
 static ptr_inihal_data *the_inihal_data;
 
 #define PREFIX "ini."
-#define EPSILON .00001
-#define CLOSE(a,b,eps) ((a)-(b) < +(eps) && (a)-(b) > -(eps))
-
 #define NEW(NAME) new_inihal_data.NAME
-
-#define CHANGED(NAME) \
-    ((old_inihal_data.NAME) - (new_inihal_data.NAME) > +(EPSILON)) \
-    || \
-    ((old_inihal_data.NAME) - (new_inihal_data.NAME) < -(EPSILON))
-
-#define CHANGED_IDX(NAME,IDX) \
-    ((old_inihal_data.NAME[IDX]) - (new_inihal_data.NAME[IDX]) > +(EPSILON)) \
-    || \
-    ((old_inihal_data.NAME[IDX]) - (new_inihal_data.NAME[IDX]) < -(EPSILON))
+#define CHANGED(NAME) rust_ini_changed(old_inihal_data.NAME, NEW(NAME))
+#define CHANGED_IDX(NAME,IDX) CHANGED(NAME[IDX])
 
 #define UPDATE(NAME) old_inihal_data.NAME = new_inihal_data.NAME
 

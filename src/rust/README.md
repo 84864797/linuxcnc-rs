@@ -10,7 +10,7 @@
 | 回零 | [Rust 回零状态机](homing/src/lib.rs) 处理单关节、分组、同步、开关和索引、旋转轴解锁、取消和解除回零 | 15 种场景逐周期对照，另有同步顺序和解除回零单元测试 |
 | 运动学 | XYZAC、XYZBC、CoreXY、Rotatekins、5axiskins 的正逆变换和 trivkins 的 identity 变换、公共坐标/关节映射已接入 Rust，C 保留插件接口、HAL 和生命周期。GenSerKins、GenHexKins、PumaKins、ScaraKins 等机器人算法仍由 C 提供 | 多轴同步和运动学切换 |
 | 解释器 | 预览桥增加批量接口，RS274NGC 语义仍由 C++ 实现 | 官方解释器测试、模态状态、宏、参数文件、刀补和重映射 |
-| 任务、IO、通信 | 待移植 task、iotask、tooldata、INI、NML | 状态机、命令序号、错误传播和 ABI |
+| 任务、IO、通信 | tooldata 的刀具表行解析、格式化、load/save 与索引查找已接入 Rust（mmap/NML 存储与 DB 进程协议仍为 C++）；INI 扫描、轴与关节参数、主轴速度、轨迹配置和 HAL 变更判断已接入 Rust；io/ioV2 的输入采样、换刀握手、abort/estop、命令派发与刀具表修改已接入 Rust（NML/HAL/INI/主循环外壳仍为 C++）；task 的执行状态机、pre/post 判定、系统命令解析与执行、任务模式/状态机（SetMode/SetState/Abort/StateRestore/Update 状态判定）、readahead/MDI 辅助状态机（checkInterpList、readahead_reading/waiting、mdi_execute_abort/hook、allow_while_idle_type）、emcTaskPlan 调度状态机、emcTaskIssueCommand 命令派发及 emctask.cc 的 plan/解释器适配函数已接入 Rust（NML 字段提取/emc* ABI 桥在 src/emc/task/task_rust_bridge.cc，解释器 pinterp/canon 桥在 src/emc/task/task_rust_interp_bridge.cc；解释器加载、用户 M 代码、NML/Python 接口与主循环仍为 C++）；NML 待移植 | 状态机、命令序号、错误传播和 ABI |
 | RTAPI、HAL 和驱动 | 待移植实时层、组件、HostMot2、hm2_eth 等 | 线程周期、共享内存、引脚与参数、看门狗、断连 |
 | 用户界面和工具 | 待迁移 AXIS、GMOCCAPY、QtVCP、配置及诊断工具 | 原配置兼容、事件循环、扩展脚本和安装升级 |
 
@@ -28,11 +28,21 @@
 
 开发验证使用独立软件回环，覆盖 XYZ 回零、点动、限位、故障、G64、G33、G33.1、探针和外部偏置。非实时 POSIX 环境的最终联测中，用户态任务循环有两次超过 50 ms，最长约 81.4 ms。该结果不能用于推断实时伺服周期或实机性能。
 
+- `libtooldata.so.0` 的刀具表行解析、格式化、load/save 和索引查找使用 [tooldata](tooldata/src/lib.rs)；mmap/NML 存储和刀具数据库进程协议仍为 C++。参见[差分测试](../../docs/rust-migration/P2-01-tooldata.md)。
+- `liblinuxcncini.so.0` 的 INI 扫描（section/tag、重复 key、续行、注释、错误码、`%i`/`%lf` 与枚举映射）使用 [inifile](inifile/src/lib.rs)；C++ 保留 `IniFile` 类、文件锁、异常、boost lexical_cast 与上层配置解析。参见[差分测试](../../docs/rust-migration/P2-02-ini.md)。
+- `io` 与 `iov2` 的 IO 状态机（HAL 输入采样、v1/v2 换刀握手、`toolchanger` fault/abort/start-change、refresh 状态动作、全部 IO 命令派发、`load_tool`/`reload_tool_number`、初始化和刀具表修改）使用 [io](io/src/lib.rs)；NML/HAL 注册与主循环、INI 读取和 tooldata 桥接保留 C++。参见[差分测试](../../docs/rust-migration/P2-03-io.md)。
+- `milltask` 的执行状态机（`emcTaskExecute` 的 ERROR/DONE/等待 motion、IO、延时、spindle 定向、系统命令、单步门控）、pre/postconditions 判定、`argvize` 与 `emcSystemCmd` 使用 [task](task/src/lib.rs)；NML 消息、解释器列表、`emcTaskIssueCommand`、`emcTaskPlan`、任务状态/接口和主循环仍为 C++。参见 [P2-04 文档](../../docs/rust-migration/P2-04-task.md)。
+- `milltask` 的任务模式/状态机（`determineMode`/`determineState`、`emcTaskSetMode`/`SetState`、`emcTaskAbort`、`emcTaskStateRestore`、`emcTaskUpdate`）也使用 [task](task/src/lib.rs)；解释器对象、NML 命令、`emcTaskPlanInit`/`emcTaskPlan*` 接口与主循环仍为 C++。
+- `milltask` 的 readahead/MDI 辅助状态机（`checkInterpList`、`readahead_reading/waiting`、`mdi_execute_abort/hook`、`allow_while_idle_type`）也使用 [task](task/src/lib.rs)；解释器 plan 接口、`interp_list`/MDI 队列与主循环仍为 C++。
+- `milltask` 的 `emcTaskPlan` 调度状态机（状态/模式/解释器状态/命令类型嵌套分派、STEP/RUN/EXECUTE、MDI 队列、错误提示）也使用 [task](task/src/lib.rs)；`emcTaskIssueCommand`、NML 字段提取与解释器/主循环接口仍为 C++。
+- `milltask` 的 `emcTaskIssueCommand` 命令派发也使用 [task](task/src/lib.rs)：Rust 负责全部命令类型分派和状态副作用；C++ 的 `task_rust_bridge.cc` 只做 NML 字段归一化与 emc* 函数 ABI 调用（97 个薄桥），不保留旧 switch。
+- `milltask` 的 `emctask.cc` plan 适配函数（wait 标志、optional stop/block delete、synch、open/read/execute/close/reset/line/level/command、abort cleanup）也使用 [task](task/src/lib.rs)；`task_rust_interp_bridge.cc` 仅调用 `pinterp`/canon ABI，解释器加载与错误打印初始化仍为 C++。
+
 自定义组件若直接包含本仓库的 homing.c，需同时链接由 [homing/module.mk](homing/module.mk) 构建的 `objects/homemod_rust.o`。历史 C 对照文件只供开发测试使用，用户安装不依赖 Git 历史。
 
 ## 运动计算的离线验证
 
-从仓库根目录运行，使用 rustup 管理的 Rust 1.100.1（Edition 2021）、Python 3 及 GCC。项目根目录的 `rust-toolchain` 固定版本，首次运行前执行 `rustup toolchain install 1.100.1 --profile minimal`。工作区默认测试 homing、motion、kinematics 和 planner，PathView 图形库依赖 Linux GL。
+从仓库根目录运行，使用 rustup 管理的 Rust 1.100.1（Edition 2021）、Python 3 及 GCC。项目根目录的 `rust-toolchain` 固定版本，首次运行前执行 `rustup toolchain install 1.100.1 --profile minimal`。工作区默认测试 homing、motion、kinematics、planner、tooldata、inifile、io 和 task，PathView 图形库依赖 Linux GL。
 
 ```sh
 cargo test --locked --offline --manifest-path src/Cargo.toml
@@ -186,3 +196,9 @@ sh src/rust/planner/motmod/test.sh "$rip" gcode
 - [rigid-tap.ngc](planner/motmod/rigid-tap.ngc) 将主轴速度命令经过速率限制后送入虚拟编码器。测试检查攻丝深度 Z0.08 mm、+120 → −180 → +120 RPM 的命令顺序和返回 Z0.18 mm 的 XYZ 反馈。后续普通进给用例把到速信号设为低电平，验证 G33.1 消耗了待处理的到速等待。
 
 这里只验证 POSIX 非实时仿真。回环反馈不模拟驱动器动态特性，不能据此判断硬件实时性。G 代码测试按任务层状态采样，逐周期比较仍由上一节的独立测试完成。
+
+## P2-04 最终状态
+
+- task 调度与执行状态机（A–E）及 emctask.cc 解释器/plan 适配层（F）已迁移到 Rust `src/rust/task`。
+- 保留 C++ 的 NML/RCS/Python/解释器加载/用户 M 代码/主循环接口见 `docs/rust-migration/P2-04-task.md`。
+- 验证：cargo 全量 190 项；task 基线差分 A 173 / B 19 / C-D 25 / E 110 行一致；正式 Debian 构建成功并打包（`linuxcnc-rs_2.9.10+rs3_amd64.deb`，SHA-256 `88d1ef545e17988bfc99703974a157a3d77797cab80dc0c008ac738ffcbab7f5`）；最终 deb 上 25 项 headless 回归通过（含 toolchanger m61、io-startup 4 项、startup-state、mdi-while-queuebuster-waitflag、18 项 HAL）。

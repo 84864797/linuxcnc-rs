@@ -1,5 +1,5 @@
-IOSRCS := emc/iotask/ioControl.cc
-IOV2SRCS := emc/iotask/ioControl_v2.cc
+IOSRCS := emc/iotask/ioControl.cc emc/iotask/io_rust_bridge.cc
+IOV2SRCS := emc/iotask/ioControl_v2.cc emc/iotask/io_rust_bridge.cc
 USERSRCS += $(IOSRCS) $(IOV2SRCS)
 
 ../bin/io: $(call TOOBJS, $(IOSRCS)) ../lib/liblinuxcnc.a ../lib/libnml.so.0 \

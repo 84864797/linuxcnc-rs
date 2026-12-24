@@ -25,6 +25,7 @@
 #include <string.h>
 #include "rtapi_mutex.h"
 #include "tooldata.hh"
+#include "tooldata_rust.h"
 
 #define UNEXPECTED_MSG fprintf(stderr,"UNEXPECTED %s %d\n",__FILE__,__LINE__);
 
@@ -96,7 +97,7 @@ static int tool_mmap_mutex_get()
         UNEXPECTED_MSG;
         fprintf(stderr,"tool_mmap_mutex_get:waited_us=%d delta_us=%d maxwait_us=%d\n\n",
                 waited_us,delta_us,maxwait_us);
-        rtapi_mutex_give(&(hptr->mutex)); // continue without mutex
+        // A timeout does not transfer ownership of the mutex.
         try_failed = 1;
     }
     if (try_failed) {return -1;}
@@ -113,7 +114,7 @@ static void tool_mmap_mutex_give()
 bool tool_mmap_is_random_toolchanger(void)
 {
     bool ans = 0;
-    tool_mmap_mutex_get();
+    if (!tool_mmap_base || tool_mmap_mutex_get()) return false;
     tooldata_header_t *hptr = HPTR();
     ans = hptr->is_random_toolchanger;
     tool_mmap_mutex_give();
@@ -213,7 +214,7 @@ void tool_mmap_close()
 
 void tooldata_last_index_set(int idx)  //force last_index
 {
-    tool_mmap_mutex_get();
+    if (!tool_mmap_base || tool_mmap_mutex_get()) return;
     tooldata_header_t *hptr = HPTR();
     if (idx < 0 || idx >= CANON_POCKETS_MAX) {
         UNEXPECTED_MSG;
@@ -226,13 +227,10 @@ void tooldata_last_index_set(int idx)  //force last_index
 
 int tooldata_last_index_get(void)
 {
-    tool_mmap_mutex_get();
-    tooldata_header_t *hptr = HPTR();
-    if (tool_mmap_base) {
-        tool_mmap_mutex_give(); return hptr->last_index;
-    } else {
-        tool_mmap_mutex_give(); return -1;
-    }
+    if (!tool_mmap_base || tool_mmap_mutex_get()) return -1;
+    const unsigned int last = (HPTR())->last_index;
+    tool_mmap_mutex_give();
+    return last < CANON_POCKETS_MAX ? static_cast<int>(last) : -1;
 } // tooldata_last_index_get()
 
 toolidx_t tooldata_put(struct CANON_TOOL_TABLE tdata,int idx)
@@ -249,7 +247,6 @@ toolidx_t tooldata_put(struct CANON_TOOL_TABLE tdata,int idx)
     }
     if (tool_mmap_mutex_get()) {
         fprintf(stderr,"!!!%5d PROBLEM: tooldata_put(): mutex get fail\n",getpid());
-        fprintf(stderr,"!!!continuing without mutex\n");
         return IDX_FAIL;
     }
 
@@ -272,7 +269,7 @@ toolidx_t tooldata_put(struct CANON_TOOL_TABLE tdata,int idx)
 void tooldata_reset()
 {
     CANON_TOOL_TABLE initdata = tooldata_entry_init();
-    tool_mmap_mutex_get();
+    if (!tool_mmap_base || tool_mmap_mutex_get()) return;
     int idx;
     for (idx = 0; idx < CANON_POCKETS_MAX; idx++) {
         CANON_TOOL_TABLE *tptr = TPTR(idx);
@@ -294,7 +291,7 @@ toolidx_t tooldata_get(CANON_TOOL_TABLE* pdata, int idx)
 
     if (tool_mmap_mutex_get()) {
         UNEXPECTED_MSG;
-        fprintf(stderr,"!!!continuing without mutex\n");
+        return IDX_FAIL;
     }
     *pdata = *TPTR(idx);
 
@@ -303,25 +300,20 @@ toolidx_t tooldata_get(CANON_TOOL_TABLE* pdata, int idx)
 
 int tooldata_find_index_for_tool(int toolno)
 {
+    if (!tool_mmap_base) { return -1; }
     tooldata_header_t *hptr = HPTR();
-    tool_mmap_mutex_get();
-    int idx;
-
-    if (toolno == -1) {tool_mmap_mutex_give(); return -1;}
-
-    if (!hptr->is_random_toolchanger && toolno == 0) {
-        tool_mmap_mutex_give(); return 0;
+    if (tool_mmap_mutex_get()) return -1;
+    if (hptr->last_index >= CANON_POCKETS_MAX) {
+        tool_mmap_mutex_give();
+        return -1;
     }
-
-    int foundidx = -1;
-    for (idx = 0; idx <= (int)hptr->last_index; idx++) { //note <=
-        CANON_TOOL_TABLE *tptr = TPTR(idx);
-        if (tptr->toolno == toolno) {
-            foundidx = idx;
-            if (foundidx==0) continue;
-            break;
-        }
-    }
+    // mmap: scan 0..=last_index; special-case toolno 0 for a nonrandom
+    // toolchanger.
+    int foundidx = rust_tooldata_find_index((const CANON_TOOL_TABLE *)TPTR(0),
+                                            (int)hptr->last_index + 1,
+                                            toolno,
+                                            hptr->is_random_toolchanger ? 1 : 0,
+                                            1);
     tool_mmap_mutex_give();
     return foundidx;
 } // tooldata_find_index_for_tool()

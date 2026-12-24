@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include <string.h>
 #include "tooldata.hh"
+#include "tooldata_rust.h"
 
 static CANON_TOOL_TABLE *the_table;
 
@@ -91,14 +92,7 @@ toolidx_t tooldata_get(CANON_TOOL_TABLE* pdata,int idx)
 
 int tooldata_find_index_for_tool(int toolno)
 {
-    int foundidx = -1;
-    if (toolno == -1) {return -1;}
-    for(int idx = 0;idx < CANON_POCKETS_MAX;idx++){
-        if ((the_table+idx)->toolno == toolno) {
-            foundidx = idx;
-            if (foundidx==0) continue;
-            break;
-        }
-    }
-    return foundidx;
+    if (!the_table) { return -1; }
+    // nml: scan the whole table, no random/nonrandom special case.
+    return rust_tooldata_find_index(the_table, CANON_POCKETS_MAX, toolno, 1, 0);
 } //tooldata_find_index_for_tool()

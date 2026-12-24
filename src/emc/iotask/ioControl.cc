@@ -70,6 +70,7 @@
 #include "rcs_print.hh"
 #include <rtapi_string.h>
 #include "tooldata.hh"
+#include "io_rust.h"
 
 static bool io_debug = 0;
 #define UNEXPECTED_MSG fprintf(stderr,"UNEXPECTED %s %d\n",__FILE__,__LINE__);
@@ -116,6 +117,174 @@ struct iocontrol_str {
 
 //static iocontrol_struct *iocontrol_data;
 static int comp_id;                                /* component ID */
+
+/* state mirror between emcioStatus and rust/io/src/lib.rs */
+static struct io_rust_pins io_pins;
+static struct io_rust_status io_status;
+static struct io_rust_runtime io_rt;
+static struct io_rust_command io_cmd;
+
+static void fill_rust_pins(void)
+{
+    memset(&io_pins, 0, sizeof io_pins);
+    io_pins.user_enable_out = iocontrol_data->user_enable_out;
+    io_pins.emc_enable_in = iocontrol_data->emc_enable_in;
+    io_pins.user_request_enable = iocontrol_data->user_request_enable;
+    io_pins.coolant_mist = iocontrol_data->coolant_mist;
+    io_pins.coolant_flood = iocontrol_data->coolant_flood;
+    io_pins.lube = iocontrol_data->lube;
+    io_pins.lube_level = iocontrol_data->lube_level;
+    io_pins.tool_prepare = iocontrol_data->tool_prepare;
+    io_pins.tool_prep_pocket = iocontrol_data->tool_prep_pocket;
+    io_pins.tool_from_pocket = iocontrol_data->tool_from_pocket;
+    io_pins.tool_prep_index = iocontrol_data->tool_prep_index;
+    io_pins.tool_prep_number = iocontrol_data->tool_prep_number;
+    io_pins.tool_number = iocontrol_data->tool_number;
+    io_pins.tool_prepared = iocontrol_data->tool_prepared;
+    io_pins.tool_change = iocontrol_data->tool_change;
+    io_pins.tool_changed = iocontrol_data->tool_changed;
+}
+
+static void load_rust_status(void)
+{
+    io_status.status = emcioStatus.status;
+    io_status.command_type = emcioStatus.command_type;
+    io_status.echo_serial_number = emcioStatus.echo_serial_number;
+    io_status.heartbeat = (int)emcioStatus.heartbeat;
+    io_status.reason = emcioStatus.reason;
+    io_status.fault = emcioStatus.fault;
+    io_status.estop = emcioStatus.aux.estop;
+    io_status.lube_on = emcioStatus.lube.on;
+    io_status.lube_level = emcioStatus.lube.level;
+    io_status.coolant_mist = emcioStatus.coolant.mist;
+    io_status.coolant_flood = emcioStatus.coolant.flood;
+    io_status.tool_in_spindle = emcioStatus.tool.toolInSpindle;
+    io_status.pocket_prepped = emcioStatus.tool.pocketPrepped;
+    io_status.tool_from_pocket = emcioStatus.tool.toolFromPocket;
+}
+
+static void store_rust_status(void)
+{
+    emcioStatus.status = io_status.status;
+    emcioStatus.command_type = io_status.command_type;
+    emcioStatus.echo_serial_number = io_status.echo_serial_number;
+    emcioStatus.heartbeat = (uint32_t)io_status.heartbeat;
+    emcioStatus.reason = io_status.reason;
+    emcioStatus.fault = io_status.fault;
+    emcioStatus.aux.estop = io_status.estop;
+    emcioStatus.lube.on = io_status.lube_on;
+    emcioStatus.lube.level = io_status.lube_level;
+    emcioStatus.coolant.mist = io_status.coolant_mist;
+    emcioStatus.coolant.flood = io_status.coolant_flood;
+    emcioStatus.tool.toolInSpindle = io_status.tool_in_spindle;
+    emcioStatus.tool.pocketPrepped = io_status.pocket_prepped;
+    emcioStatus.tool.toolFromPocket = io_status.tool_from_pocket;
+}
+
+static void fill_rust_command(NMLTYPE type)
+{
+    memset(&io_cmd, 0, sizeof io_cmd);
+    io_cmd.cmd_type = (int)type;
+    switch (type) {
+    case EMC_TOOL_ABORT_TYPE:
+        io_cmd.reason = ((EMC_TOOL_ABORT *)emcioCommand)->reason;
+        break;
+    case EMC_TOOL_PREPARE_TYPE:
+        io_cmd.tool = ((EMC_TOOL_PREPARE *)emcioCommand)->tool;
+        break;
+    case EMC_TOOL_LOAD_TOOL_TABLE_TYPE:
+        io_cmd.file = ((EMC_TOOL_LOAD_TOOL_TABLE *)emcioCommand)->file;
+        break;
+    case EMC_TOOL_SET_OFFSET_TYPE: {
+        EMC_TOOL_SET_OFFSET *m = (EMC_TOOL_SET_OFFSET *)emcioCommand;
+        io_cmd.pocket = m->pocket;
+        io_cmd.toolno = m->toolno;
+        memcpy(io_cmd.offset, &m->offset, sizeof io_cmd.offset);
+        io_cmd.diameter = m->diameter;
+        io_cmd.frontangle = m->frontangle;
+        io_cmd.backangle = m->backangle;
+        io_cmd.orientation = m->orientation;
+        break;
+    }
+    case EMC_TOOL_SET_NUMBER_TYPE:
+        io_cmd.tool = ((EMC_TOOL_SET_NUMBER *)emcioCommand)->tool;
+        break;
+    case EMC_SET_DEBUG_TYPE:
+        io_cmd.debug = ((EMC_SET_DEBUG *)emcioCommand)->debug;
+        break;
+    default:
+        break;
+    }
+}
+
+static void log_io_command(NMLTYPE type, const struct io_rust_command *cmd)
+{
+    switch (type) {
+    case EMC_IO_INIT_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_IO_INIT\n");
+        break;
+    case EMC_TOOL_HALT_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_TOOL_HALT\n");
+        break;
+    case EMC_TOOL_ABORT_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_TOOL_ABORT\n");
+        break;
+    case EMC_TOOL_LOAD_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_TOOL_LOAD loaded=%d prepped=%d\n",
+                        emcioStatus.tool.toolInSpindle,
+                        emcioStatus.tool.pocketPrepped);
+        break;
+    case EMC_TOOL_UNLOAD_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_TOOL_UNLOAD\n");
+        break;
+    case EMC_TOOL_LOAD_TOOL_TABLE_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_TOOL_LOAD_TOOL_TABLE\n");
+        break;
+    case EMC_TOOL_SET_OFFSET_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG,
+            "EMC_TOOL_SET_OFFSET idx=%d toolno=%d zoffset=%lf, xoffset=%lf, diameter=%lf, "
+            "frontangle=%lf, backangle=%lf, orientation=%d\n",
+            cmd->pocket, cmd->toolno, cmd->offset[2], cmd->offset[0],
+            cmd->diameter, cmd->frontangle, cmd->backangle, cmd->orientation);
+        break;
+    case EMC_COOLANT_MIST_ON_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_COOLANT_MIST_ON\n");
+        break;
+    case EMC_COOLANT_MIST_OFF_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_COOLANT_MIST_OFF\n");
+        break;
+    case EMC_COOLANT_FLOOD_ON_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_COOLANT_FLOOD_ON\n");
+        break;
+    case EMC_COOLANT_FLOOD_OFF_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_COOLANT_FLOOD_OFF\n");
+        break;
+    case EMC_AUX_ESTOP_ON_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_AUX_ESTOP_ON\n");
+        break;
+    case EMC_AUX_ESTOP_OFF_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_AUX_ESTOP_OFF\n");
+        break;
+    case EMC_AUX_ESTOP_RESET_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_AUX_ESTOP_RESET\n");
+        break;
+    case EMC_LUBE_ON_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_LUBE_ON\n");
+        break;
+    case EMC_LUBE_OFF_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_LUBE_OFF\n");
+        break;
+    case EMC_SET_DEBUG_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_SET_DEBUG\n");
+        break;
+    case EMC_TOOL_START_CHANGE_TYPE:
+        rtapi_print_msg(RTAPI_MSG_DBG, "EMC_TOOL_START_CHANGE\n");
+        break;
+    default:
+        break;
+    }
+}
+
 
 /********************************************************************
 *
@@ -484,183 +653,6 @@ static int iocontrol_hal_init(void)
 *
 * Called By: main
 ********************************************************************/
-static void hal_init_pins(void)
-{
-    *(iocontrol_data->user_enable_out)=0;    /* output, FALSE when EMC wants stop */
-    *(iocontrol_data->user_request_enable)=0;/* output, used to reset HAL latch */
-    *(iocontrol_data->coolant_mist)=0;       /* coolant mist output pin */
-    *(iocontrol_data->coolant_flood)=0;      /* coolant flood output pin */
-    *(iocontrol_data->lube)=0;               /* lube output pin */
-    *(iocontrol_data->tool_prepare)=0;       /* output, pin that notifies HAL it needs to prepare a tool */
-    *(iocontrol_data->tool_prep_number)=0;   /* output, pin that holds the tool number to be prepared, only valid when tool-prepare=TRUE */
-    *(iocontrol_data->tool_prep_pocket)=0;   /* output, pin that holds the pocketno for the tool to be prepared, only valid when tool-prepare=TRUE */
-    *(iocontrol_data->tool_from_pocket)=0;   /* output, always 0 at startup */
-    *iocontrol_data->tool_prep_index=0;      /* output, pin that holds the internal index (idx) of the tool to be prepared, for debug */
-    *(iocontrol_data->tool_change)=0;        /* output, notifies a tool-change should happen (emc should be in the tool-change position) */
-}
-
-
-/********************************************************************
-*
-* Description: read_hal_inputs(void)
-*                        Reads the pin values from HAL
-*                        this function gets called once per cycle
-*                        It sets the values for the emcioStatus.aux.*
-*
-* Returns:        returns > 0 if any of the status has changed
-*                we then need to update through NML
-*
-* Side Effects: updates values
-*
-* Called By: main every CYCLE
-********************************************************************/
-static int read_hal_inputs(void)
-{
-    int oldval, retval = 0;
-
-    oldval = emcioStatus.aux.estop;
-
-    if ( *(iocontrol_data->emc_enable_in)==0) //check for estop from HW
-        emcioStatus.aux.estop = 1;
-    else
-        emcioStatus.aux.estop = 0;
-
-    if (oldval != emcioStatus.aux.estop) {
-        retval = 1;
-    }
-
-
-    oldval = emcioStatus.lube.level;
-    emcioStatus.lube.level = *(iocontrol_data->lube_level);        //check for lube_level from HW
-    if (oldval != emcioStatus.lube.level) {
-        retval = 1;
-    }
-    return retval;
-}
-
-void load_tool(int idx) {
-    CANON_TOOL_TABLE tdata;
-    if(random_toolchanger) {
-        char *comment_temp;
-        // swap the tools between the desired pocket and the spindle pocket
-
-        CANON_TOOL_TABLE tzero,tpocket;
-        if (   tooldata_get(&tzero,0    ) != IDX_OK
-            || tooldata_get(&tpocket,idx) != IDX_OK) {
-            UNEXPECTED_MSG; return;
-        }
-        // spindle-->pocket (specified by idx)
-        tooldata_db_notify(SPINDLE_UNLOAD,tzero.toolno,idx,tzero);
-        tzero.pocketno = tpocket.pocketno;
-        if (tooldata_put(tzero,idx) != IDX_OK) {
-            UNEXPECTED_MSG;
-        }
-
-        // pocket-->spindle (idx==0)
-        tooldata_db_notify(SPINDLE_LOAD,tpocket.toolno,0,tpocket);
-        tpocket.pocketno = 0;
-        if (tooldata_put(tpocket,0) != IDX_OK) {
-            UNEXPECTED_MSG;
-        }
-
-        comment_temp = ttcomments[0];
-        ttcomments[0] = ttcomments[idx];
-        ttcomments[idx] = comment_temp;
-
-        if (0 != tooldata_save(io_tool_table_file,ttcomments)) {
-            emcioStatus.status = RCS_ERROR;
-        }
-    } else if(idx == 0) {
-        // on non-random tool-changers, asking for pocket 0 is the secret
-        // handshake for "unload the tool from the spindle"
-        tdata = tooldata_entry_init();
-        tdata.toolno   = 0; // nonrandom unload tool from spindle
-        tdata.pocketno = 0; // nonrandom unload tool from spindle
-        if (tooldata_put(tdata,0) != IDX_OK) {
-            UNEXPECTED_MSG; return;
-        }
-        if (tooldata_db_notify(SPINDLE_UNLOAD,0,0,tdata)) { UNEXPECTED_MSG; }
-    } else {
-        // just copy the desired tool to the spindle
-        if (tooldata_get(&tdata,idx) != IDX_OK) {
-            UNEXPECTED_MSG; return;
-        }
-        if (tooldata_put(tdata,0) != IDX_OK) {
-            UNEXPECTED_MSG; return;
-        }
-        // notify idx==0 tool in spindle:
-        CANON_TOOL_TABLE temp;
-        if (tooldata_get(&temp,0) != IDX_OK) { UNEXPECTED_MSG; }
-        if (tooldata_db_notify(SPINDLE_LOAD,temp.toolno,0,temp)) { UNEXPECTED_MSG; }
-    }
-} // load_tool()
-
-void reload_tool_number(int toolno) {
-    CANON_TOOL_TABLE tdata;
-    if(random_toolchanger) return; // doesn't need special handling here
-    for(int idx = 1; idx <= tooldata_last_index_get(); idx++) { //note <=
-        if (tooldata_get(&tdata,idx) != IDX_OK) {
-            UNEXPECTED_MSG; return;
-        }
-        if(tdata.toolno == toolno) {
-            load_tool(idx);
-            break;
-        }
-    }
-}
-
-/********************************************************************
-*
-* Description: read_tool_inputs(void)
-*                        Reads the tool-pin values from HAL
-*                        this function gets called once per cycle
-*                        It sets the values for the emcioStatus.aux.*
-*
-* Returns:        returns which of the status has changed
-*                we then need to update through NML (a bit different as read_hal_inputs)
-*
-* Side Effects: updates values
-*
-* Called By: main every CYCLE
-********************************************************************/
-static int read_tool_inputs(void)
-{
-    if (*iocontrol_data->tool_prepare && *iocontrol_data->tool_prepared) {
-        emcioStatus.tool.pocketPrepped = *iocontrol_data->tool_prep_index; //check if tool has been (idx) prepared
-        *(iocontrol_data->tool_prepare) = 0;
-        emcioStatus.status = RCS_DONE;  // we finally finished to do tool-changing, signal task with RCS_DONE
-        return 10; //prepped finished
-    }
-
-    if (*iocontrol_data->tool_change && *iocontrol_data->tool_changed) {
-        if(!random_toolchanger && emcioStatus.tool.pocketPrepped == 0) {
-            emcioStatus.tool.toolInSpindle = 0;
-            emcioStatus.tool.toolFromPocket  =  *(iocontrol_data->tool_from_pocket) = 0;
-        } else {
-            // the tool now in the spindle is the one that was prepared
-            CANON_TOOL_TABLE tdata;
-            if (tooldata_get(&tdata,emcioStatus.tool.pocketPrepped) != IDX_OK) {
-                UNEXPECTED_MSG; return -1;
-            }
-            emcioStatus.tool.toolInSpindle = tdata.toolno;
-            emcioStatus.tool.toolFromPocket = *(iocontrol_data->tool_from_pocket) = tdata.pocketno;
-        }
-        if (emcioStatus.tool.toolInSpindle == 0) {
-             emcioStatus.tool.toolFromPocket =  *(iocontrol_data->tool_from_pocket) = 0;
-        }
-        *(iocontrol_data->tool_number) = emcioStatus.tool.toolInSpindle; //likewise in HAL
-        load_tool(emcioStatus.tool.pocketPrepped);
-        emcioStatus.tool.pocketPrepped = -1; //reset the tool preped number, -1 to permit tool 0 to be loaded
-        *(iocontrol_data->tool_prep_number) = 0; //likewise in HAL
-        *(iocontrol_data->tool_prep_pocket) = 0; //likewise in HAL
-        *(iocontrol_data->tool_prep_index)  = 0; //likewise in HAL
-        *(iocontrol_data->tool_change) = 0; //also reset the tool change signal
-        emcioStatus.status = RCS_DONE;        // we finally finished to do tool-changing, signal task with RCS_DONE
-        return 11; //change finished
-    }
-    return 0;
-}
-
 static void do_hal_exit(void) {
     hal_exit(comp_id);
 }
@@ -727,6 +719,8 @@ int main(int argc, char *argv[])
         return -1;
     }
 
+    fill_rust_pins();
+
     atexit(do_hal_exit);
 #ifdef TOOL_NML //{
 #else //}{
@@ -751,6 +745,20 @@ int main(int argc, char *argv[])
 
     tooldata_init(random_toolchanger);
     tooldata_set_db(io_db_mode);
+
+    io_rt.proto = 1;
+    io_rt.random = random_toolchanger;
+    io_rt.support_start_change = 0;
+#ifdef TOOL_NML
+    io_rt.tool_nml = 1;
+#else
+    io_rt.tool_nml = 0;
+#endif
+    io_rt.toolchanger_reason = 0;
+    io_rt.ttcomments = ttcomments;
+    io_rt.tool_table_file = io_tool_table_file;
+    io_rt.emc_debug = &emc_debug;
+
     // io process must be started before task
 #ifdef TOOL_NML //{
     tool_nml_register( (CANON_TOOL_TABLE*)&(emcioStatus.tool.toolTable));
@@ -771,375 +779,79 @@ int main(int argc, char *argv[])
             io_db_mode = DB_NOTUSED;
         }
     }
+    io_rt.db_mode = (int)io_db_mode;
 
     // on nonrandom machines, always start by assuming the spindle is empty
-    if(!random_toolchanger) {
-        ttcomments[0][0] = '\0';
-        CANON_TOOL_TABLE tdata = tooldata_entry_init();
-        tdata.pocketno =  0; //nonrandom init
-        tdata.toolno   = -1; //nonrandom init
-        if (tooldata_put(tdata,0) != IDX_OK) {
-            UNEXPECTED_MSG;
-        }
-    }
+    rust_io_initial_tooldata(&io_rt);
     if (0 != tooldata_load(io_tool_table_file, ttcomments)) {
         rcs_print_error("can't load tool table.\n");
     }
     done = 0;
 
     /* set status values to 'normal' */
-    emcioStatus.aux.estop = 1; //estop=1 means to emc that ESTOP condition is met
-    emcioStatus.tool.pocketPrepped = -1;
-    if (random_toolchanger) {
-        CANON_TOOL_TABLE tdata;
-        if (tooldata_get(&tdata,0) != IDX_OK) {
-            UNEXPECTED_MSG; return -1;
-        }
-        emcioStatus.tool.toolInSpindle = tdata.toolno;
-    } else {
-        emcioStatus.tool.toolInSpindle = 0;
+    load_rust_status();
+    fill_rust_pins();
+    if (rust_io_init_state(&io_pins, &io_status, &io_rt) != 0) {
+        return -1;
     }
-    emcioStatus.coolant.mist = 0;
-    emcioStatus.coolant.flood = 0;
-    emcioStatus.lube.on = 0;
-    emcioStatus.lube.level = 1;
-    *(iocontrol_data->tool_number) = emcioStatus.tool.toolInSpindle;
+    store_rust_status();
 
     while (!done) {
         // check for inputs from HAL (updates emcioStatus)
-        // returns 1 if any of the HAL pins changed from the last time we checked
-        /* if an external ESTOP is activated (or another hal-pin has changed)
-           a NML message has to be pushed to EMC.
-           the way it was done status was only checked at the end of a command */
-        if (read_hal_inputs() > 0) {
+        load_rust_status();
+        fill_rust_pins();
+        int hal_changed = rust_io_read_hal_inputs(&io_pins, &io_status, &io_rt);
+        if (hal_changed > 0) {
+            store_rust_status();
             emcioStatus.command_type = EMC_IO_STAT_TYPE;
-            emcioStatus.echo_serial_number =
-                emcioCommand->serial_number+1; //need for different serial number, because we are pushing a new message
+            emcioStatus.echo_serial_number = emcioCommand->serial_number + 1;
             emcioStatus.heartbeat++;
             emcioStatusBuffer->write(&emcioStatus);
         }
-        ;
-        if ( (tool_status = read_tool_inputs() ) > 0) { // in case of tool prep (or change) update, we only need to change the state (from RCS_EXEC
-            emcioStatus.command_type = EMC_IO_STAT_TYPE; // to RCS_DONE, no need for different serial_number
-            emcioStatus.echo_serial_number =
-                emcioCommand->serial_number;
+        fill_rust_pins();
+        tool_status = rust_io_read_tool_inputs(&io_pins, &io_status, &io_rt);
+        store_rust_status();
+        if (tool_status != 0) {
+            emcioStatus.command_type = EMC_IO_STAT_TYPE;
+            emcioStatus.echo_serial_number = emcioCommand->serial_number;
             emcioStatus.heartbeat++;
             emcioStatusBuffer->write(&emcioStatus);
         }
 
         /* read NML, run commands */
         if (-1 == emcioCommandBuffer->read()) {
-            /* bad command, wait until next cycle */
             esleep(emc_io_cycle_time);
-            /* and repeat */
             continue;
         }
 
-        if (0 == emcioCommand ||        // bad command pointer
-            0 == emcioCommand->type ||        // bad command type
-            emcioCommand->serial_number == emcioStatus.echo_serial_number) {        // command already finished
-            /* wait until next cycle */
+        if (0 == emcioCommand ||
+            0 == emcioCommand->type ||
+            emcioCommand->serial_number == emcioStatus.echo_serial_number) {
             esleep(emc_io_cycle_time);
-            /* and repeat */
             continue;
         }
 
         type = emcioCommand->type;
-        emcioStatus.status = RCS_DONE;
-
-        switch (type) {
-        case 0:
-            break;
-
-        case EMC_IO_INIT_TYPE:
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_IO_INIT\n");
-            hal_init_pins();
-            break;
-
-        case EMC_TOOL_INIT_TYPE:
-            tooldata_load(io_tool_table_file, ttcomments);
-            reload_tool_number(emcioStatus.tool.toolInSpindle);
-            break;
-
-        case EMC_TOOL_HALT_TYPE:
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_TOOL_HALT\n");
-            break;
-
-        case EMC_TOOL_ABORT_TYPE:
-            // this gets sent on any Task Abort, so it might be safer to stop
-            // the spindle  and coolant
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_TOOL_ABORT\n");
-            emcioStatus.coolant.mist = 0;
-            emcioStatus.coolant.flood = 0;
-            *(iocontrol_data->coolant_mist)=0;                /* coolant mist output pin */
-            *(iocontrol_data->coolant_flood)=0;                /* coolant flood output pin */
-            *(iocontrol_data->tool_change)=0;                /* abort tool change if in progress */
-            *(iocontrol_data->tool_prepare)=0;                /* abort tool prepare if in progress */
-            break;
-
-        case EMC_TOOL_PREPARE_TYPE:
-            {
-                int idx = 0;
-                int toolno = ((EMC_TOOL_PREPARE*)emcioCommand)->tool;
-                CANON_TOOL_TABLE tdata;
-                idx  = tooldata_find_index_for_tool(toolno);
-#ifdef TOOL_NML
-                if (!random_toolchanger && toolno == 0) { idx = 0; }
-#endif
-                if (idx == -1) {  // not found
-                    emcioStatus.tool.pocketPrepped = -1;
-                } else {
-                    if (tooldata_get(&tdata,idx) != IDX_OK) {
-                        UNEXPECTED_MSG;
-                    }
-                    rtapi_print_msg(RTAPI_MSG_DBG, "EMC_TOOL_PREPARE tool=%d idx=%d\n", toolno, idx);
-
-                    *(iocontrol_data->tool_prep_index)  = idx; // any type of changer
-
-                    // Note: some of the following logic could be simplified
-                    //       but is maintained to preserve runtests expectations
-                    // Set HAL pins for tool number, pocket, and index.
-                    if (random_toolchanger) {
-                        // RANDOM_TOOLCHANGER
-                        *(iocontrol_data->tool_prep_number) = tdata.toolno;
-                        if (idx == 0) {
-                            emcioStatus.tool.pocketPrepped      = 0; // pocketPrepped is an idx
-                            *(iocontrol_data->tool_prep_pocket) = 0;
-                            break;
-                        }
-                        *(iocontrol_data->tool_prep_pocket) = tdata.pocketno;
-                    } else {
-                        // NON_RANDOM_TOOLCHANGER
-                        if (idx == 0) {
-                            emcioStatus.tool.pocketPrepped      = 0; // pocketPrepped is an idx
-                            *(iocontrol_data->tool_prep_number) = 0;
-                            *(iocontrol_data->tool_prep_pocket) = 0;
-                        } else {
-                            *(iocontrol_data->tool_prep_number) = tdata.toolno;
-                            *(iocontrol_data->tool_prep_pocket) = tdata.pocketno;
-                        }
-                    }
-                    // it doesn't make sense to prep the spindle pocket
-                    if (random_toolchanger && idx == 0) {
-                        emcioStatus.tool.pocketPrepped = 0; // idx
-                        break;
-                    }
-                }
-
-                /* then set the prepare pin to tell external logic to get started */
-                *(iocontrol_data->tool_prepare) = 1;
-                // the feedback logic is done inside read_hal_inputs()
-                // we only need to set RCS_EXEC if RCS_DONE is not already set by the above logic
-                if (tool_status != 10) //set above to 10 in case PREP already finished (HAL loopback machine)
-                    emcioStatus.status = RCS_EXEC;
-            }
-            break;
-        case EMC_TOOL_LOAD_TYPE:
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_TOOL_LOAD loaded=%d prepped=%d\n", emcioStatus.tool.toolInSpindle, emcioStatus.tool.pocketPrepped);
-
-        {
-            // it doesn't make sense to load a tool from the spindle pocket
-            if (random_toolchanger && emcioStatus.tool.pocketPrepped == 0) {
-                break;
-            }
-
-            // it's not necessary to load the tool already in the spindle
-            CANON_TOOL_TABLE tdata;
-            if (tooldata_get(&tdata, emcioStatus.tool.pocketPrepped) != IDX_OK) {
-                UNEXPECTED_MSG;
-            }
-            if (!random_toolchanger && (emcioStatus.tool.pocketPrepped > 0) &&
-                (emcioStatus.tool.toolInSpindle == tdata.toolno) ) {
-                break;
-            }
-
-            if (emcioStatus.tool.pocketPrepped != -1) {
-                //notify HW for toolchange
-                *(iocontrol_data->tool_change) = 1;
-                // the feedback logic is done inside read_hal_inputs() we only
-                // need to set RCS_EXEC if RCS_DONE is not already set by the
-                // above logic
-                if (tool_status != 11)
-                    // set above to 11 in case LOAD already finished (HAL
-                    // loopback machine)
-                    emcioStatus.status = RCS_EXEC;
-            }
-            break;
-        }
-        case EMC_TOOL_UNLOAD_TYPE:
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_TOOL_UNLOAD\n");
-            emcioStatus.tool.toolInSpindle = 0;
-            break;
-
-        case EMC_TOOL_LOAD_TOOL_TABLE_TYPE:
-            {
-                const char *filename =
-                    ((EMC_TOOL_LOAD_TOOL_TABLE *) emcioCommand)->file;
-                if(!strlen(filename)) filename = io_tool_table_file;
-                rtapi_print_msg(RTAPI_MSG_DBG, "EMC_TOOL_LOAD_TOOL_TABLE\n");
-                if (0 != tooldata_load(filename, ttcomments)) {
-                    emcioStatus.status = RCS_ERROR;
-                } else {
-                    reload_tool_number(emcioStatus.tool.toolInSpindle);
-                }
-            }
-            break;
-        case EMC_TOOL_SET_OFFSET_TYPE:
-            {
-                int idx, toolno, o;
-                double d, f, b;
-                EmcPose offs;
-
-                idx    = ((EMC_TOOL_SET_OFFSET *) emcioCommand)->pocket;
-                toolno = ((EMC_TOOL_SET_OFFSET *) emcioCommand)->toolno;
-                offs   = ((EMC_TOOL_SET_OFFSET *) emcioCommand)->offset;
-                d = ((EMC_TOOL_SET_OFFSET *) emcioCommand)->diameter;
-                f = ((EMC_TOOL_SET_OFFSET *) emcioCommand)->frontangle;
-                b = ((EMC_TOOL_SET_OFFSET *) emcioCommand)->backangle;
-                o = ((EMC_TOOL_SET_OFFSET *) emcioCommand)->orientation;
-
-                rtapi_print_msg(RTAPI_MSG_DBG,
-                     "EMC_TOOL_SET_OFFSET idx=%d toolno=%d zoffset=%lf, "
-                     "xoffset=%lf, diameter=%lf, "
-                     "frontangle=%lf, backangle=%lf, orientation=%d\n",
-                     idx, toolno, offs.tran.z, offs.tran.x, d, f, b, o);
-                CANON_TOOL_TABLE tdata;
-                if (tooldata_get(&tdata,idx) != IDX_OK) {
-                    UNEXPECTED_MSG;
-                }
-                tdata.toolno = toolno;
-                tdata.offset = offs;
-                tdata.diameter = d;
-                tdata.frontangle = f;
-                tdata.backangle = b;
-                tdata.orientation = o;
-                if (tooldata_put(tdata,idx) != IDX_OK) {
-                    UNEXPECTED_MSG;
-                }
-                if (0 != tooldata_save(io_tool_table_file, ttcomments)) {
-                    emcioStatus.status = RCS_ERROR;
-                }
-                if (io_db_mode == DB_ACTIVE) {
-                    int pno = idx; // for random_toolchanger
-                    if (!random_toolchanger) { pno = tdata.pocketno; }
-                    if (tooldata_db_notify(TOOL_OFFSET,toolno,pno,tdata)) {
-                        UNEXPECTED_MSG;
-                    }
-                }
-            }
-            break;
-
-        case EMC_TOOL_SET_NUMBER_TYPE: //m61q-
-            {
-                int idx;
-
-                idx = ((EMC_TOOL_SET_NUMBER *) emcioCommand)->tool;
-                CANON_TOOL_TABLE tdata;
-                if (tooldata_get(&tdata,idx) != IDX_OK) {
-                    UNEXPECTED_MSG;
-                }
-                load_tool(idx);
-
-                idx=0; // update spindle (fix legacy behavior)
-                if (tooldata_get(&tdata,idx) != IDX_OK) {
-                   UNEXPECTED_MSG;
-                }
-                emcioStatus.tool.toolInSpindle = tdata.toolno;
-                rtapi_print_msg(RTAPI_MSG_DBG,
-                     "EMC_TOOL_SET_NUMBER old_loaded_tool=%d new_idx_number=%d new_tool=%d\n"
-                     , emcioStatus.tool.toolInSpindle, idx, tdata.toolno);
-                //likewise in HAL
-                *(iocontrol_data->tool_number) = emcioStatus.tool.toolInSpindle;
-                if (emcioStatus.tool.toolInSpindle == 0) {
-                    emcioStatus.tool.toolFromPocket =  *(iocontrol_data->tool_from_pocket) = 0; // no tool in spindle
-                }
-            }
-            break;
-
-        case EMC_COOLANT_MIST_ON_TYPE:
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_COOLANT_MIST_ON\n");
-            emcioStatus.coolant.mist = 1;
-            *(iocontrol_data->coolant_mist) = 1;
-            break;
-
-        case EMC_COOLANT_MIST_OFF_TYPE:
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_COOLANT_MIST_OFF\n");
-            emcioStatus.coolant.mist = 0;
-            *(iocontrol_data->coolant_mist) = 0;
-            break;
-
-        case EMC_COOLANT_FLOOD_ON_TYPE:
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_COOLANT_FLOOD_ON\n");
-            emcioStatus.coolant.flood = 1;
-            *(iocontrol_data->coolant_flood) = 1;
-            break;
-
-        case EMC_COOLANT_FLOOD_OFF_TYPE:
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_COOLANT_FLOOD_OFF\n");
-            emcioStatus.coolant.flood = 0;
-            *(iocontrol_data->coolant_flood) = 0;
-            break;
-
-        case EMC_AUX_ESTOP_ON_TYPE:
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_AUX_ESTOP_ON\n");
-            /* assert an ESTOP to the outside world (thru HAL) */
-            *(iocontrol_data->user_enable_out) = 0; //disable on ESTOP_ON
-            hal_init_pins(); //resets all HAL pins to safe value
-            break;
-
-        case EMC_AUX_ESTOP_OFF_TYPE:
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_AUX_ESTOP_OFF\n");
-            /* remove ESTOP */
-            *(iocontrol_data->user_enable_out) = 1; //we're good to enable on ESTOP_OFF
-            /* generate a rising edge to reset optional HAL latch */
-            *(iocontrol_data->user_request_enable) = 1;
-            break;
-
-        case EMC_AUX_ESTOP_RESET_TYPE:
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_AUX_ESTOP_RESET\n");
-            // doesn't do anything right now, this will need to come from GUI
-            // but that means task needs to be rewritten/rethinked
-            break;
-
-        case EMC_LUBE_ON_TYPE:
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_LUBE_ON\n");
-            emcioStatus.lube.on = 1;
-            *(iocontrol_data->lube) = 1;
-            break;
-
-        case EMC_LUBE_OFF_TYPE:
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_LUBE_OFF\n");
-            emcioStatus.lube.on = 0;
-            *(iocontrol_data->lube) = 0;
-            break;
-
-        case EMC_SET_DEBUG_TYPE:
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_SET_DEBUG\n");
-            emc_debug = ((EMC_SET_DEBUG *) emcioCommand)->debug;
-            break;
-
-        case EMC_TOOL_START_CHANGE_TYPE:
-            rtapi_print_msg(RTAPI_MSG_DBG, "EMC_TOOL_START_CHANGE\n");
-            break;
-
-        default:
+        fill_rust_command(type);
+        log_io_command(type, &io_cmd);
+        fill_rust_pins();
+        int unknown = rust_io_handle_command(&io_pins, &io_status, &io_rt, &io_cmd,
+                                             tool_status);
+        store_rust_status();
+        if (unknown) {
             rtapi_print("IO: unknown command %s\n", emcSymbolLookup(type));
-            break;
-        }                        /* switch (type) */
+        }
 
         // ack for the received command
         emcioStatus.command_type = type;
         emcioStatus.echo_serial_number = emcioCommand->serial_number;
-        //set above, to allow some commands to fail this
-        //emcioStatus.status = RCS_DONE;
         emcioStatus.heartbeat++;
         emcioStatusBuffer->write(&emcioStatus);
 
         esleep(emc_io_cycle_time);
         /* clear reset line to allow for a later rising edge */
         *(iocontrol_data->user_request_enable) = 0;
-
-    }        // end of "while (! done)" loop
+    }
 
     if (emcErrorBuffer != 0) {
         delete emcErrorBuffer;

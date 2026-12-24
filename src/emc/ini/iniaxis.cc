@@ -29,12 +29,10 @@
 #include "emccfg.h"		// default values for globals
 
 #include "inihal.hh"
+#include "ini_config.hh"
 
 extern value_inihal_data old_inihal_data;
 double ext_offset_a_or_v_ratio[EMCMOT_MAX_AXIS]; // all zero
-
-// default ratio or external offset velocity,acceleration
-#define DEFAULT_A_OR_V_RATIO 0
 
 /*
   loadAxis(int axis)
@@ -57,31 +55,14 @@ double ext_offset_a_or_v_ratio[EMCMOT_MAX_AXIS]; // all zero
 
 static int loadAxis(int axis, EmcIniFile *axisIniFile)
 {
-    char axisString[16];
-    double limit;
-    double maxVelocity;
-    double maxAcceleration;
-    int    lockingjnum = -1; // -1 ==> locking joint not used
-
-    // compose string to match, axis = 0 -> AXIS_X etc.
-    switch (axis) {
-	case 0: snprintf(axisString, sizeof(axisString), "AXIS_X"); break;
-	case 1: snprintf(axisString, sizeof(axisString), "AXIS_Y"); break;
-	case 2: snprintf(axisString, sizeof(axisString), "AXIS_Z"); break;
-	case 3: snprintf(axisString, sizeof(axisString), "AXIS_A"); break;
-	case 4: snprintf(axisString, sizeof(axisString), "AXIS_B"); break;
-	case 5: snprintf(axisString, sizeof(axisString), "AXIS_C"); break;
-	case 6: snprintf(axisString, sizeof(axisString), "AXIS_U"); break;
-	case 7: snprintf(axisString, sizeof(axisString), "AXIS_V"); break;
-	case 8: snprintf(axisString, sizeof(axisString), "AXIS_W"); break;
-    }
-
+    if (axis < 0 || axis >= EMCMOT_MAX_AXIS || axis >= 9) return -1;
+    char axisString[] = "AXIS_X";
+    axisString[5] = "XYZABCUVW"[axis];
     axisIniFile->EnableExceptions(EmcIniFile::ERR_CONVERSION);
-    
+    AxisConfig cfg;
+    if (rust_ini_axis(axisIniFile, axisString, read_ini_field, &cfg)) return -1;
     try {
-        // set min position limit
-        limit = -1e99;	                // default
-        axisIniFile->Find(&limit, "MIN_LIMIT", axisString);
+        double limit = cfg.min_limit;
         if (0 != emcAxisSetMinPositionLimit(axis, limit)) {
             if (emc_debug & EMC_DEBUG_CONFIG) {
                 rcs_print_error("bad return from emcAxisSetMinPositionLimit\n");
@@ -90,9 +71,7 @@ static int loadAxis(int axis, EmcIniFile *axisIniFile)
         }
         old_inihal_data.axis_min_limit[axis] = limit;
 
-        // set max position limit
-        limit = 1e99;	                // default
-        axisIniFile->Find(&limit, "MAX_LIMIT", axisString);
+        limit = cfg.max_limit;
         if (0 != emcAxisSetMaxPositionLimit(axis, limit)) {
             if (emc_debug & EMC_DEBUG_CONFIG) {
                 rcs_print_error("bad return from emcAxisSetMaxPositionLimit\n");
@@ -101,24 +80,12 @@ static int loadAxis(int axis, EmcIniFile *axisIniFile)
         }
         old_inihal_data.axis_max_limit[axis] = limit;
 
-        ext_offset_a_or_v_ratio[axis] = DEFAULT_A_OR_V_RATIO;
-        axisIniFile->Find(&ext_offset_a_or_v_ratio[axis], "OFFSET_AV_RATIO", axisString);
-
-#define REPLACE_AV_RATIO 0.1
-#define MAX_AV_RATIO     0.9
-        if (   (ext_offset_a_or_v_ratio[axis] < 0)
-            || (ext_offset_a_or_v_ratio[axis] > MAX_AV_RATIO)
-           ) {
-           rcs_print_error("\n   Invalid:[%s]OFFSET_AV_RATIO= %8.5f\n"
-                             "   Using:  [%s]OFFSET_AV_RATIO= %8.5f\n",
-                           axisString,ext_offset_a_or_v_ratio[axis],
-                           axisString,REPLACE_AV_RATIO);
-           ext_offset_a_or_v_ratio[axis] = REPLACE_AV_RATIO;
+        if (cfg.ratio != cfg.requested_ratio) {
+            rcs_print_error("Invalid [%s] OFFSET_AV_RATIO=%g, using %g\n",
+                            axisString, cfg.requested_ratio, cfg.ratio);
         }
-
-        // set maximum velocities for axis: vel,ext_offset_vel
-        maxVelocity = DEFAULT_AXIS_MAX_VELOCITY;
-        axisIniFile->Find(&maxVelocity, "MAX_VELOCITY", axisString);
+        ext_offset_a_or_v_ratio[axis] = cfg.ratio;
+        const double maxVelocity = cfg.velocity;
         if (0 != emcAxisSetMaxVelocity(axis,
                    (1 - ext_offset_a_or_v_ratio[axis]) * maxVelocity,
                    (    ext_offset_a_or_v_ratio[axis]) * maxVelocity)) {
@@ -129,9 +96,7 @@ static int loadAxis(int axis, EmcIniFile *axisIniFile)
         }
         old_inihal_data.axis_max_velocity[axis] = maxVelocity;
 
-        // set maximum accels for axis: acc,ext_offset_acc
-        maxAcceleration = DEFAULT_AXIS_MAX_ACCELERATION;
-        axisIniFile->Find(&maxAcceleration, "MAX_ACCELERATION", axisString);
+        const double maxAcceleration = cfg.acceleration;
         if (0 != emcAxisSetMaxAcceleration(axis,
                     (1 - ext_offset_a_or_v_ratio[axis]) * maxAcceleration,
                     (    ext_offset_a_or_v_ratio[axis]) * maxAcceleration)) {
@@ -142,8 +107,7 @@ static int loadAxis(int axis, EmcIniFile *axisIniFile)
         }
         old_inihal_data.axis_max_acceleration[axis] = maxAcceleration;
 
-        axisIniFile->Find(&lockingjnum, "LOCKING_INDEXER_JOINT", axisString);
-        if (0 != emcAxisSetLockingJoint(axis, lockingjnum)) {
+        if (0 != emcAxisSetLockingJoint(axis, cfg.locking_joint)) {
             if (emc_debug & EMC_DEBUG_CONFIG) {
                 rcs_print_error("bad return from emcAxisSetLockingJoint\n");
             }

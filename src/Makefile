@@ -1269,6 +1269,10 @@ include rust/planner/tpmod/module.mk
 include rust/motion/module.mk
 include rust/homing/module.mk
 include rust/kinematics/module.mk
+include rust/tooldata/module.mk
+include rust/inifile/module.mk
+include rust/io/module.mk
+include rust/task/module.mk
 else
 .PHONY: rust-planner
 rust-planner:

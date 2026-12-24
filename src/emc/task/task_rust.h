@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// C interface to rust/task/src/lib.rs (task execution state machine).
+#ifndef TASK_RUST_H
+#define TASK_RUST_H
+
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+struct task_rust_exec_env {
+    void **task_command;
+    int *stepping;
+    int *stepping_wait;
+    int *stepped_line;
+    int *task_eager;
+    int *system_cmd_pid;
+    int *aux_input_wait_index;
+    int *aux_input_wait_type;
+    double *task_exec_delay_timeout;
+    int *exec_state;
+    int *current_line;
+    int *call_level;
+    double *delay_left;
+    bool *input_timeout;
+    int *interp_state;
+    bool *queue_full;
+    int *motion_status;
+    int *io_status;
+
+    int (*issue_command)(void *);
+    int (*task_abort)(void);
+    int (*io_abort)(int);
+    int (*spindle_abort)(int);
+    void (*mdi_abort)(void);
+    int (*plan_close)(void);
+    int (*plan_reset)(void);
+    void (*abort_cleanup)(int);
+    void (*queue_synch)(void);
+    int (*plan_level)(void);
+    void (*set_motion_id)(int);
+    void (*operator_error_text)(const char *);
+    void (*operator_error_orient_fault)(int);
+    int (*orient_state)(void);
+    void (*report_orient_faults)(void);
+    int (*synch_di)(int);
+    int (*spindle_count)(void);
+    double (*now)(void);
+    void *(*interp_get)(void);
+    int (*interp_line_number)(void);
+    void (*interp_clear)(void);
+    int (*command_type)(void *);
+    int (*command_now)(void *);
+    void (*log_line)(const char *);
+};
+
+int rust_task_check_preconditions(int cmd_type, int now);
+struct task_rust_ctl_env {
+    int *mdi_or_auto;
+    int *task_mode;
+    int *task_state;
+    int *task_interp_state;
+    int *task_exec_state;
+    int *task_paused;
+    int *task_motion_line;
+    int *task_read_line;
+    char *task_command;
+    int *task_call_level;
+    char *task_file;
+    int *task_active_gcodes;
+    int *task_active_mcodes;
+    double *task_active_settings;
+    bool *task_optional_stop;
+    bool *task_block_delete;
+    int *task_heartbeat;
+    int *motion_mode;
+    bool *motion_enabled;
+    int *motion_spindles;
+    int *motion_joints;
+    int *motion_id;
+    void *motion_tag;
+    int *io_estop;
+    void **emc_task_command;
+    int *stepping;
+    int *stepping_wait;
+
+    int (*jogging_is_active)(void);
+    int (*all_homed)(void);
+    void (*operator_error_text)(const char *);
+    int (*traj_set_mode)(int);
+    int (*plan_synch)(void);
+    int (*motion_abort)(void);
+    int (*spindle_abort)(int);
+    int (*joint_disable)(int);
+    int (*traj_disable)(void);
+    int (*io_abort)(int);
+    int (*lube_off)(void);
+    int (*joint_unhome)(int);
+    void (*abort_cleanup)(int);
+    int (*traj_enable)(void);
+    int (*joint_enable)(int);
+    int (*lube_on)(void);
+    int (*aux_estop_off)(void);
+    int (*aux_estop_on)(void);
+    int (*plan_close)(void);
+    int (*plan_reset)(void);
+    void (*interp_list_clear)(void);
+    void (*queue_synch)(void);
+    int (*restore_from_tag)(const void *);
+    void (*interp_file)(char *);
+    int (*interp_active_modes)(int *, int *, double *, const void *);
+    void (*interp_active_g_codes)(int *);
+    void (*interp_active_m_codes)(int *);
+    void (*interp_active_settings)(double *);
+    int (*optional_stop)(void);
+    int (*block_delete)(void);
+};
+
+int rust_task_determine_mode(int traj_mode, int mdi_or_auto);
+
+struct task_rust_interp_env {
+    int *plan_wait;
+    int *taskplanopen;
+    int *task_motion_line;
+    int *task_current_line;
+    int *task_read_line;
+    char *task_file;
+    bool *motion_inpos;
+    void (*print_interp_error)(int);
+};
+
+int rust_task_plan_set_wait(struct task_rust_interp_env *env);
+int rust_task_plan_is_wait(struct task_rust_interp_env *env);
+int rust_task_plan_clear_wait(struct task_rust_interp_env *env);
+int rust_task_plan_set_optional_stop(struct task_rust_interp_env *env, int state);
+int rust_task_plan_set_block_delete(struct task_rust_interp_env *env, int state);
+int rust_task_plan_synch(struct task_rust_interp_env *env);
+void rust_task_plan_exit(struct task_rust_interp_env *env);
+int rust_task_plan_open(struct task_rust_interp_env *env, const char *file);
+int rust_task_plan_read(struct task_rust_interp_env *env);
+int rust_task_plan_execute(struct task_rust_interp_env *env, const char *command);
+int rust_task_plan_execute_line(struct task_rust_interp_env *env, const char *command, int line);
+int rust_task_plan_close(struct task_rust_interp_env *env);
+int rust_task_plan_reset(struct task_rust_interp_env *env);
+int rust_task_plan_line(struct task_rust_interp_env *env);
+int rust_task_plan_level(struct task_rust_interp_env *env);
+int rust_task_plan_command(struct task_rust_interp_env *env, char *cmd);
+int rust_task_abort_cleanup(struct task_rust_interp_env *env, int reason, const char *message);
+
+struct task_rust_issue_cmd {
+    int cmd_type;
+    void *cmd_ptr;
+    int id;
+    int joint;
+    int joint_or_axis;
+    int jjogmode;
+    int tool;
+    int toolno;
+    int pocket;
+    int orientation;
+    int spindle;
+    int mode;
+    int state;
+    int index;
+    int input_type;
+    int wait_type;
+    int probe_type;
+    int indexer_jnum;
+    int g5x_index;
+    int turn;
+    int use_index;
+    int encoder_does_not_reset;
+    int ignore_limits;
+    int is_shared;
+    int home_sequence;
+    int volatile_home;
+    int locking_indexer;
+    int absolute_encoder;
+    int debug;
+    int line;
+    int enable;
+    int now;
+    int dout_start;
+    int dout_end;
+    int velocity_mode;
+    int state_bool;
+    int adaptive_status;
+    int comp_type;
+    int wait_for_speed;
+    int move_type;
+    int cond;
+    double scale;
+    double velocity;
+    double ini_maxvel;
+    double acceleration;
+    double vel;
+    double incr;
+    double pos;
+    double backlash;
+    double home;
+    double home_offset;
+    double home_final_vel;
+    double search_vel;
+    double latch_vel;
+    double ferror;
+    double limit;
+    double delay;
+    double tolerance;
+    double feed_per_revolution;
+    double rotation;
+    double diameter;
+    double frontangle;
+    double backangle;
+    double speed;
+    double factor;
+    double xoffset;
+    double orient_angle;
+    double start;
+    double end;
+    double timeout;
+    double pose1[9];
+    double cart1[3];
+    double cart2[3];
+    const char *str1;
+};
+
+struct task_rust_issue_env {
+    int *task_mode;
+    int *task_interp_state;
+    int *task_current_line;
+    int *task_exec_state;
+    int *task_paused;
+    char *task_file;
+    char *task_command;
+    double *task_tool_offset;
+    double *task_g5x_offset;
+    int *task_g5x_index;
+    double *task_g92_offset;
+    double *task_rotation_xy;
+    bool *task_input_timeout;
+    int *task_debug;
+    int *taskplanopen;
+    int *no_force_homing;
+    int *program_start_line;
+    int *interp_resume_state;
+    int *mdi_level;
+    int *mdi_next;
+    int *mdi_wait;
+    int *stepping;
+    int *stepping_wait;
+    int *aux_input_wait_index;
+    int *aux_input_wait_type;
+    double *task_exec_delay_timeout;
+    int *emc_debug;
+    int *motion_spindles;
+    void **emc_task_command;
+    void (*mdi_execute_abort)(void);
+    void (*queue_synch)(void);
+};
+
+void task_rust_fill_issue_cmd(const void *cmd, struct task_rust_issue_cmd *out);
+int rust_task_issue_command(struct task_rust_issue_env *env,
+                            const struct task_rust_issue_cmd *cmd);
+struct task_rust_plan_cmd_env {
+    int *task_state;
+    int *task_mode;
+    int *task_interp_state;
+    int *task_paused;
+    int *echo_serial;
+    bool *motion_paused;
+    int *motion_queue;
+    int *interp_resume_state;
+    int *stepping;
+    int *stepping_wait;
+    int (*mdi_execute_queue_len)(void);
+    void (*mdi_execute_queue_append)(void *);
+    int *task_queued_mdi;
+    int (*interp_list_len)(void);
+    void **emc_task_command;
+    void *(*current_command)(void);
+    int (*command_type)(void *);
+    int (*command_serial)(void *);
+    int (*issue_command)(void *);
+    int (*queue_command)(void *);
+    void (*queue_synch)(void);
+    int (*issue_synch)(void);
+    int (*issue_run_from_start)(void);
+    int (*plan_set_wait)(void);
+    int (*plan_is_wait)(void);
+    void (*readahead_reading)(void);
+    void (*readahead_waiting)(void);
+    void (*mdi_execute_hook)(void);
+    int (*allow_while_idle_type)(void);
+    int (*traj_pause)(void);
+    int (*traj_step)(void);
+    void (*operator_error_type)(int, int);
+    int (*external_offset_applied)(void);
+};
+
+int rust_task_plan(struct task_rust_plan_cmd_env *env);
+struct task_rust_plan_env {
+    int *interp_state;
+    int *exec_state;
+    int *read_line;
+    int *motion_line;
+    char *task_command;
+    int *task_queued_mdi;
+    int *motion_queue;
+    int *io_status;
+    int *program_start_line;
+    int *mdi_level;
+    int *mdi_next;
+    int *mdi_wait;
+    void **emc_task_command;
+    int *taskplanopen;
+    int *interp_max_len;
+
+    int (*plan_is_wait)(void);
+    int (*plan_clear_wait)(void);
+    int (*plan_read)(void);
+    int (*plan_line)(void);
+    int (*plan_command)(char *);
+    int (*plan_execute_null)(void);
+    int (*plan_set_wait)(void);
+    int (*plan_synch)(void);
+    int (*plan_close)(void);
+    int (*plan_reset)(void);
+    int (*plan_level)(void);
+    void (*queue_synch)(void);
+    int (*interp_list_len)(void);
+    void *(*interp_list_get)(void);
+    void (*interp_list_clear)(void);
+    int (*mdi_queue_len)(void);
+    int (*mdi_queue_pop_to_interp)(void);
+    int (*mdi_queue_clear)(void);
+    void (*mdi_queue_empty_execute)(void);
+    void (*mdi_abort_log)(int);
+    void (*mdi_done_log)(const char *);
+    void (*operator_error_from_msg)(void *);
+    void (*abort_cleanup_msg)(int, const char *);
+    int (*command_type)(void *);
+    int (*current_command_type)(void);
+    void (*canon_update_end_point)(void);
+};
+
+int rust_task_check_interp_list(struct task_rust_plan_env *env);
+void rust_task_readahead_reading(struct task_rust_plan_env *env);
+void rust_task_readahead_waiting(struct task_rust_plan_env *env);
+void rust_task_mdi_execute_abort(struct task_rust_plan_env *env);
+void rust_task_mdi_execute_hook(struct task_rust_plan_env *env);
+int rust_task_allow_while_idle_type(struct task_rust_plan_env *env);
+int rust_task_determine_state(int io_estop, int traj_enabled);
+int rust_task_abort(struct task_rust_ctl_env *env);
+int rust_task_state_restore(struct task_rust_ctl_env *env);
+int rust_task_set_mode(struct task_rust_ctl_env *env, int mode);
+int rust_task_set_state(struct task_rust_ctl_env *env, int state);
+int rust_task_update_state(struct task_rust_ctl_env *env);
+int rust_task_check_postconditions(int cmd_type);
+int rust_task_argvize(const char *src, char *dst, int dst_len,
+                      char **argv, int argv_len);
+int rust_task_system_cmd(char *s, int *pid, int debug);
+int rust_task_execute(struct task_rust_exec_env *env);
+#ifdef __cplusplus
+}
+#endif
+#endif

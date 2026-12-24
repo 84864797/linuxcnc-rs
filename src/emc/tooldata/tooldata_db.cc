@@ -24,7 +24,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <string.h>
-#include "tooldata.hh"
+#include "tooldata_rust.h"
 #include <sys/poll.h>
 
 #define DB_VERSION "v2.1"
@@ -138,7 +138,7 @@ static int send_request(char *cmd)
 {
     // expect request with \n
     if (db_debug) {fprintf(stderr,"SEND:  %s\n",cmd);}
-    if (write(PARENT_WRITE_FD, cmd,strlen(cmd) ) < 0) {
+    if (write(PARENT_WRITE_FD, cmd, strlen(cmd)) != (ssize_t)strlen(cmd)) {
         perror("send_request write");
         return -1;
     }
@@ -160,19 +160,20 @@ static int read_reply(char reply[],int len)
         return -1;
     }
     count = read(PARENT_READ_FD, buffer, sizeof(buffer)-1);
-    if (count > 1) {
+    if (count > 1 && !memchr(buffer, 0, count)) {
         buffer[count] = 0;
         // strip \n
-        if (buffer[strlen(buffer)-1] =='\n') {
-            buffer[strlen(buffer)-1] = 0;
+        if (buffer[count-1] =='\n') {
+            buffer[count-1] = 0;
         }
     } else {
         fprintf(stderr,"read_reply IO Error count=%d\n",count);
         return -1;
     }
     snprintf(reply,len,"%s",buffer);
-    if (strstr(reply,"NAK")) {
+    if (!strncmp(reply,"NAK",3)) {
         fprintf(stderr,"!!!! %s\n",reply);
+        return -1;
     }
     if (db_debug) {fprintf(stderr,"RECV:  %s\n",reply);}
     return strlen(reply);
@@ -231,7 +232,7 @@ int tooldata_db_getall() {
         }
     }
     // update the single-entry tbl file (typ: db_spindle.tbl)
-    tooldata_save((char*)NULL,(char**)NULL);
+    if (tooldata_save(nullptr, nullptr) != 0) return -1;
     initial_getall = 0;
     return 0;
 } // tooldata_db_getall()
@@ -306,46 +307,11 @@ int tooldata_db_notify(tool_notify_t ntype,
                        CANON_TOOL_TABLE tdata)
 {
     if (!db_live) return 0;   //silently ignore
-    char **ttcomments = NULL; //not used with db
-    char msg[CANON_TOOL_ENTRY_LEN +20];
-    char buffer[CANON_TOOL_ENTRY_LEN] = {0};
-
-    // make a tool line suitable for notifying db_program
-    // caller may specify pocketno different from tdata.pocketno
-    CANON_TOOL_TABLE notifydata;
-    notifydata = tooldata_entry_init(); //nulls
-    notifydata.toolno   = toolno;
-    notifydata.pocketno = pocketno;
-    switch (ntype) {
-    case SPINDLE_LOAD: // 'l' command
-         tooldata_format_toolline(pocketno,
-                                  1, // ignore_zero_values
-                                  notifydata, ttcomments, buffer);
-         snprintf(msg,sizeof(msg),"l %s\n",buffer);
-         if (db_debug) {fprintf(stderr,"SPINDLE_LOAD:%s\n",msg);}
-         break;
-    case SPINDLE_UNLOAD: // 'u' command
-         tooldata_format_toolline(pocketno,
-                                  1, // ignore_zero_values
-                                  notifydata, ttcomments, buffer);
-         snprintf(msg,sizeof(msg),"u %s\n",buffer);
-         if (db_debug) {fprintf(stderr,"SPINDLE_UNLOAD:%s\n",msg);}
-         break;
-    case TOOL_OFFSET: // 'p' command
-         notifydata          = tdata;  // from caller
-         notifydata.toolno   = toolno;
-         notifydata.pocketno = pocketno;
-         tooldata_format_toolline(pocketno,
-                                  0, // do not ignore_zero_values
-                                  notifydata, ttcomments, buffer);
-         snprintf(msg,sizeof(msg),"p %s\n",buffer);
-         if (db_debug) {fprintf(stderr,"PUT:   %s\n",msg);}
-         break;
-    default: UNEXPECTED_MSG;
-    }
-    send_and_verify(msg);
-
-    return 0;
+    static_assert(SPINDLE_LOAD == 0 && SPINDLE_UNLOAD == 1 && TOOL_OFFSET == 2);
+    char msg[CANON_TOOL_ENTRY_LEN + 20];
+    if (rust_tooldata_db_message(ntype, toolno, pocketno, &tdata, msg, sizeof msg))
+        return -1;
+    return send_and_verify(msg);
 } // tooldata_db_notify()
 
 #undef UNEXPECTED_MSG

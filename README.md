@@ -1,6 +1,6 @@
 # LinuxCNC-RS
 
-LinuxCNC-RS 基于 [LinuxCNC 2.9.10](https://github.com/LinuxCNC/linuxcnc/tree/v2.9.10)，使用 Rust 实现轨迹规划、运动控制核心、回零状态机、XYZAC、XYZBC、CoreXY、Rotatekins、5axiskins 运动学计算、公共坐标关节映射及刀路预览。仓库包含完整源码，可在 Debian 12 上直接编译并安装为独立的 USPACE 应用。
+LinuxCNC-RS 基于 [LinuxCNC 2.9.10](https://github.com/LinuxCNC/linuxcnc/tree/v2.9.10)，使用 Rust 实现轨迹规划、运动控制核心、回零状态机、XYZAC、XYZBC、CoreXY、Rotatekins、5axiskins 运动学计算、公共坐标关节映射、刀路预览、刀具表、INI 配置解析、换刀握手和任务调度核心。仓库包含完整源码，可在 Debian 12 上直接编译并安装为独立的 USPACE 应用。
 
 ## 下载、编译和安装
 

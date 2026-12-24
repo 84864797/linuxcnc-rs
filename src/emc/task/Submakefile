@@ -14,6 +14,8 @@ MILLTASKSRCS := \
 	emc/task/emctask.cc \
 	emc/task/emccanon.cc \
 	emc/task/emctaskmain.cc \
+	emc/task/task_rust_bridge.cc \
+	emc/task/task_rust_interp_bridge.cc \
 	emc/motion/usrmotintf.cc \
 	emc/motion/emcmotutil.c \
 	emc/task/taskintf.cc \
