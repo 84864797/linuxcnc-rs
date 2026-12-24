@@ -2,6 +2,7 @@
 #![no_std]
 pub mod bridge5;
 pub mod corexy;
+pub mod mapping;
 mod math;
 pub mod rotate;
 pub mod trt;

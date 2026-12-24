@@ -8,7 +8,7 @@
 | 运动控制 | 默认 USPACE motmod 的命令处理、关节指令、主轴控制和伺服输出计算由 Rust 执行，C 对接模块和 HAL 接口 | 离线对照、三轴回环和 AUTO 仿真已通过，实时最坏执行时间待测 |
 | 轨迹规划 | 已离线验证队列、插补、换段、抛物线混合、XYZ 过渡段自动入队、可选逐轴约束、短直线合并、有界前瞻、反向历史回退、主轴等待与同步、攻丝、同步 IO 和主循环 | Rust 队列、过渡参数、裁剪、插补、非同步段的单周期速度及抛物线混合速度计算已通过独立 tpmod 和无界面 G 代码仿真，待验证更多刀路及实时性 |
 | 回零 | [Rust 回零状态机](homing/src/lib.rs) 处理单关节、分组、同步、开关和索引、旋转轴解锁、取消和解除回零 | 15 种场景逐周期对照，另有同步顺序和解除回零单元测试 |
-| 运动学 | XYZAC、XYZBC、CoreXY、Rotatekins、5axiskins 的正逆变换已接入 Rust，C 保留插件接口、HAL 和关节映射。其他插件仍由 C 提供 | 多轴同步和运动学切换 |
+| 运动学 | XYZAC、XYZBC、CoreXY、Rotatekins、5axiskins 的正逆变换和 trivkins 的 identity 变换、公共坐标/关节映射已接入 Rust，C 保留插件接口、HAL 和生命周期。GenSerKins、GenHexKins、PumaKins、ScaraKins 等机器人算法仍由 C 提供 | 多轴同步和运动学切换 |
 | 解释器 | 预览桥增加批量接口，RS274NGC 语义仍由 C++ 实现 | 官方解释器测试、模态状态、宏、参数文件、刀补和重映射 |
 | 任务、IO、通信 | 待移植 task、iotask、tooldata、INI、NML | 状态机、命令序号、错误传播和 ABI |
 | RTAPI、HAL 和驱动 | 待移植实时层、组件、HostMot2、hm2_eth 等 | 线程周期、共享内存、引脚与参数、看门狗、断连 |
@@ -24,6 +24,7 @@
 - `xyzac-trt-kins.so` 和 `xyzbc-trt-kins.so` 共享 [TRT 正逆变换](kinematics/src/trt.rs)。参见[插件差分测试](../../docs/rust-migration/P1-01-trt-kinematics.md)。
 - `corexykins.so` 和 `rotatekins.so` 分别使用 [CoreXY](kinematics/src/corexy.rs) 和 [Rotatekins](kinematics/src/rotate.rs) 正逆变换。参见[插件差分测试](../../docs/rust-migration/P1-02-corexy-rotatekins.md)。
 - `5axiskins.so` 使用 [桥式铣床 s2r](kinematics/src/bridge5.rs) 计算球坐标偏置，每次调用读取 `pivot-length` HAL 引脚。参见[插件差分测试](../../docs/rust-migration/P1-03-5axiskins.md)。
+- `trivkins.so` 与 `kins_util.c` 共享 [坐标/关节映射](kinematics/src/mapping.rs)：坐标字母解析、主关节选择和重复关节展开在 Rust 中完成，映射状态固定在 C 侧并只建立一次。`genhexkins.so`、`genserkins.so`、`scarakins.so`、`pumakins.so` 及上述 switchkins 插件通过 `kins_util.o` 使用同一实现。参见[插件差分测试](../../docs/rust-migration/P1-04-trivkins-mapping.md)。
 
 开发验证使用独立软件回环，覆盖 XYZ 回零、点动、限位、故障、G64、G33、G33.1、探针和外部偏置。非实时 POSIX 环境的最终联测中，用户态任务循环有两次超过 50 ms，最长约 81.4 ms。该结果不能用于推断实时伺服周期或实机性能。
 
