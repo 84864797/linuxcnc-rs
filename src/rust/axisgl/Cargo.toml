@@ -1,0 +1,11 @@
+[package]
+name = "axisgl"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+description = "Rust GLX context, OpenGL emission and mouse navigation for AXIS"
+
+[lib]
+name = "axisgl"
+path = "lib.rs"
+crate-type = ["rlib", "cdylib"]

@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
-members = ["pathview", "rust/homing", "rust/kinematics", "rust/motion", "rust/planner", "rust/tooldata", "rust/inifile", "rust/io", "rust/task"]
+members = ["pathview", "rust/homing", "rust/kinematics", "rust/motion", "rust/planner", "rust/tooldata", "rust/inifile", "rust/io", "rust/task", "rust/axisgl", "rust/gmoccapy"]
 default-members = ["rust/homing", "rust/kinematics", "rust/motion", "rust/planner", "rust/tooldata", "rust/inifile", "rust/io", "rust/task"]

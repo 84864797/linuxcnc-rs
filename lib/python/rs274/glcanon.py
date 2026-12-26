@@ -18,6 +18,7 @@
 from rs274 import Translated, ArcsToSegmentsMixin, OpenGLTk
 from OpenGL.GL import *
 from OpenGL.GLU import *
+import axisgl
 import math
 import hershey
 from rs274 import pv_store
@@ -587,6 +588,9 @@ class GlCanonDraw:
 
     @with_context
     def basic_lighting(self):
+        if axisgl.available():
+            axisgl.basic_lighting(self.colors['tool_ambient'], self.colors['tool_diffuse'], canon=True)
+            return
         glLightfv(GL_LIGHT0, GL_POSITION, (1, -1, 1, 0))
         glLightfv(GL_LIGHT0, GL_AMBIENT, self.colors['tool_ambient'] + (0,))
         glLightfv(GL_LIGHT0, GL_DIFFUSE, self.colors['tool_diffuse'] + (0,))
@@ -600,6 +604,17 @@ class GlCanonDraw:
 
     def select(self, x, y):
         if self.canon is None: return
+        if axisgl.available():
+            import ctypes
+            show_rapids = 1 if self.get_show_rapids() else 0
+            sr = self.dlist('select_rapids', gen=self.make_selection_list) if show_rapids else 0
+            sn = self.dlist('select_norapids', gen=self.make_selection_list)
+            line = ctypes.c_int64(-1)
+            axisgl.lib().axisgl_select(
+                axisgl.handle(), float(x), float(y), show_rapids, sr, sn,
+                ctypes.byref(line))
+            self.set_highlight_line(line.value if line.value >= 0 else None)
+            return
         pmatrix = glGetDoublev(GL_PROJECTION_MATRIX)
         glMatrixMode(GL_PROJECTION)
         glPushMatrix()
@@ -639,7 +654,7 @@ class GlCanonDraw:
 
     def dlist(self, name, n=1, gen=lambda n: None):
         if name not in self._dlists:
-            base = glGenLists(n)
+            base = axisgl.gen_lists(n) if axisgl.available() else glGenLists(n)
             self._dlists[name] = base, n
             gen(base)
         return self._dlists[name][0]
@@ -654,11 +669,17 @@ class GlCanonDraw:
             self._invalidate_pathview()
         if name not in self._dlists: return
         base, count = self._dlists.pop(name)
-        glDeleteLists(base, count)
+        if axisgl.available():
+            axisgl.delete_lists(base, count)
+        else:
+            glDeleteLists(base, count)
 
     def __del__(self):
         for base, count in list(self._dlists.values()):
-            glDeleteLists(base, count)
+            if axisgl.available():
+                axisgl.delete_lists(base, count)
+            else:
+                glDeleteLists(base, count)
 
     def update_highlight_variable(self,line):
         self.highlight_line = line
@@ -668,7 +689,10 @@ class GlCanonDraw:
         if line == self.get_highlight_line(): return
         self.update_highlight_variable(line)
         highlight = self.dlist('highlight')
-        glNewList(highlight, GL_COMPILE)
+        if axisgl.available():
+            axisgl.new_list(highlight, GL_COMPILE)
+        else:
+            glNewList(highlight, GL_COMPILE)
         if line is not None and self.canon is not None:
             if self.is_foam():
                 glPushMatrix()
@@ -688,7 +712,10 @@ class GlCanonDraw:
             z = (self.canon.min_extents[2] + self.canon.max_extents[2])/2
         else:
             x, y, z = 0.0, 0.0, 0.0
-        glEndList()
+        if axisgl.available():
+            axisgl.end_list()
+        else:
+            glEndList()
         self.set_centerpoint(x, y, z)
 
     @with_context_swap
@@ -1966,24 +1993,43 @@ class GlCanonDraw:
     def make_selection_list(self, unused=None):
         select_rapids = self.dlist('select_rapids')
         select_program = self.dlist('select_norapids')
-        glNewList(select_rapids, GL_COMPILE)
+        if axisgl.available():
+            axisgl.new_list(select_rapids, GL_COMPILE)
+        else:
+            glNewList(select_rapids, GL_COMPILE)
         if self.canon: self.canon.draw(1, False)
-        glEndList()
-        glNewList(select_program, GL_COMPILE)
+        if axisgl.available():
+            axisgl.end_list()
+            axisgl.new_list(select_program, GL_COMPILE)
+        else:
+            glEndList()
+            glNewList(select_program, GL_COMPILE)
         if self.canon: self.canon.draw(1, True)
-        glEndList()
+        if axisgl.available():
+            axisgl.end_list()
+        else:
+            glEndList()
 
     def make_main_list(self, unused=None):
         started = time.perf_counter()
         program = self.dlist('program_norapids')
         rapids = self.dlist('program_rapids')
-        glNewList(program, GL_COMPILE)
+        if axisgl.available():
+            axisgl.new_list(program, GL_COMPILE)
+        else:
+            glNewList(program, GL_COMPILE)
         if self.canon: self.canon.draw(0, True)
-        glEndList()
-
-        glNewList(rapids, GL_COMPILE)
+        if axisgl.available():
+            axisgl.end_list()
+            axisgl.new_list(rapids, GL_COMPILE)
+        else:
+            glEndList()
+            glNewList(rapids, GL_COMPILE)
         if self.canon: self.canon.draw(0, False)
-        glEndList()
+        if axisgl.available():
+            axisgl.end_list()
+        else:
+            glEndList()
         if os.getenv("LINUXCNC_PATHVIEW_PROFILE") == "1":
             print("[PathView] display_lists_ms=%.3f" %
                   ((time.perf_counter()-started)*1000), file=sys.stderr)

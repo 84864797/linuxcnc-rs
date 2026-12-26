@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "axisgl"
+version = "0.1.0"
+
+[[package]]
+name = "gmoccapy"
+version = "0.1.0"
+dependencies = [
+ "linuxcnc-inifile",
+]
+
+[[package]]
 name = "linuxcnc-homing"
 version = "0.1.0"
 

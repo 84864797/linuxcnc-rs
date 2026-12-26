@@ -34,6 +34,7 @@
 #include <X11/Xmu/StdCmap.h>  /* for XmuLookupStandardColormap */
 #endif
 #include <GL/glx.h>
+#include "axisgl_bridge.h"
 
 /*** Mac headers ***/
 #elif defined(macintosh) && !defined(WIN32) && !defined(X11)
@@ -897,6 +898,11 @@ void Togl_CreateCommand( char *cmd_name, Togl_CmdProc *cmd_proc)
  */
 void Togl_MakeCurrent( const struct Togl *togl )
 {
+   if (axisgl_p_make_current && togl->GlCtx) {
+      axisgl_p_make_current(togl->TkWin, Tk_WindowId(togl->TkWin),
+                            togl->GlCtx, &axisgl_tk_fns);
+      return;
+   }
 #if defined(WIN32)
    int res = wglMakeCurrent(togl->tglGLHdc, togl->tglGLHglrc);
    assert(res == TRUE);
@@ -1639,6 +1645,42 @@ static Window Togl_CreateWindow(Tk_Window tkwin,
 
 #if defined(X11)
    /* Make sure OpenGL's GLX extension supported */
+   if (axisgl_p_create_x11) {
+      AxisGlxConfig cfg;
+      AxisGlxResult res;
+      struct Togl *shareWith = togl->ShareList ? FindTogl(togl->ShareList) : NULL;
+      struct Togl *shareCtxWith = togl->ShareContext ? FindTogl(togl->ShareContext) : NULL;
+      memset(&cfg, 0, sizeof(cfg));
+      memset(&res, 0, sizeof(res));
+      cfg.rgba_flag = togl->RgbaFlag;
+      cfg.rgba_red = togl->RgbaRed;
+      cfg.rgba_green = togl->RgbaGreen;
+      cfg.rgba_blue = togl->RgbaBlue;
+      cfg.alpha_flag = togl->AlphaFlag;
+      cfg.alpha_size = togl->AlphaSize;
+      cfg.depth_flag = togl->DepthFlag;
+      cfg.depth_size = togl->DepthSize;
+      cfg.double_flag = togl->DoubleFlag;
+      cfg.stencil_flag = togl->StencilFlag;
+      cfg.stencil_size = togl->StencilSize;
+      cfg.accum_flag = togl->AccumFlag;
+      cfg.accum_red = togl->AccumRed;
+      cfg.accum_green = togl->AccumGreen;
+      cfg.accum_blue = togl->AccumBlue;
+      cfg.accum_alpha = togl->AccumAlpha;
+      cfg.aux_number = togl->AuxNumber;
+      cfg.indirect = togl->Indirect;
+      cfg.private_cmap_flag = togl->PrivateCmapFlag;
+      cfg.share_list = shareCtxWith ? shareCtxWith->GlCtx : (shareWith ? shareWith->GlCtx : NULL);
+      if (axisgl_p_create_x11(togl->TkWin, parent, togl->Width, togl->Height,
+                              &cfg, &axisgl_tk_fns, &res)) {
+         togl->GlCtx = (GLXContext)res.context;
+         return (Window)res.window;
+      }
+      Tcl_SetResult(togl->Interp, res.error[0] ? res.error : "Togl: Rust GLX creation failed",
+                    TCL_VOLATILE);
+      return DUMMY_WINDOW;
+   }
    if (!glXQueryExtension(dpy, &dummy, &dummy)) {
      Tcl_SetResult(togl->Interp, "Togl: X server has no OpenGL GLX extension",TCL_STATIC);
      return DUMMY_WINDOW;
@@ -2120,6 +2162,11 @@ static void ToglCmdDeletedProc( ClientData clientData )
 
    /* NEW in togl 1.5 beta 3 */
 #if defined(X11)
+   if (axisgl_p_destroy && togl->TkWin) {
+      /* Tk_DestroyWindow below owns the native window and colormap. */
+      axisgl_p_destroy(togl->TkWin, 0, togl->GlCtx, 0, &axisgl_tk_fns);
+      togl->GlCtx = NULL;
+   }
    if (togl->GlCtx) {
       /* XXX this might be bad if two or more Togl widgets share a context */
       glXDestroyContext( togl->display, togl->GlCtx );
@@ -2211,8 +2258,13 @@ static void Togl_EventProc(ClientData clientData, XEvent *eventPtr)
              togl->Height != Tk_Height(togl->TkWin)) {
             togl->Width = Tk_Width(togl->TkWin);
             togl->Height = Tk_Height(togl->TkWin);
-            XResizeWindow(Tk_Display(togl->TkWin), Tk_WindowId(togl->TkWin),
-                          togl->Width, togl->Height);
+            if (axisgl_p_resize) {
+               axisgl_p_resize(togl->TkWin, Tk_WindowId(togl->TkWin),
+                               togl->Width, togl->Height, &axisgl_tk_fns);
+            } else {
+               XResizeWindow(Tk_Display(togl->TkWin), Tk_WindowId(togl->TkWin),
+                             togl->Width, togl->Height);
+            }
 #if defined(X11)
             if (togl->OverlayFlag) {
                XResizeWindow( Tk_Display(togl->TkWin), togl->OverlayWindow,
@@ -2293,6 +2345,10 @@ void Togl_PostRedisplay( struct Togl *togl )
 void Togl_SwapBuffers( const struct Togl *togl )
 {
    if (togl->DoubleFlag) {
+      if (axisgl_p_swap_buffers) {
+         axisgl_p_swap_buffers(togl->TkWin, Tk_WindowId(togl->TkWin), &axisgl_tk_fns);
+         return;
+      }
 #if defined(WIN32)
       int res = SwapBuffers(togl->tglGLHdc);
       assert(res == TRUE);

@@ -32,6 +32,19 @@ for module in tpmod_rust motmod homemod xyzac-trt-kins xyzbc-trt-kins corexykins
     test -n "$(find "$private/lib" -name "$module.so" -print -quit)"
 done
 test -f "$private/lib/python/rs274/libpathview_cache.so"
+test -f "$private/lib/python/libaxisgl.so"
+test -f "$private/lib/python/libgmoccapy.so"
+test -f "$private/lib/python/_togl.so"
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$private/lib/python" LINUXCNC_AXISGL=1 LINUXCNC_GMOCCAPY=1 "$PYTHON" - <<'PYBRIDGE'
+import axisgl
+import gmoccapy_rust
+if not axisgl.available() or not gmoccapy_rust.available():
+    raise SystemExit("Missing Rust UI bridge")
+for operation in ("create_x11", "make_current", "swap_buffers", "resize", "destroy"):
+    getattr(axisgl.lib(), "axisgl_togl_" + operation)
+if gmoccapy_rust.ui_call("get_jog_mode", {"motion_mode": 1}) != 1:
+    raise SystemExit("GMOCCAPY bridge check failed")
+PYBRIDGE
 grep -q LINUXCNC_PATHVIEW "$private/lib/python/rs274/glcanon.py"
 test -n "$(find "$private/lib" -name trivkins.so -print -quit)"
 test -f "$private/lib/python/rs274/pv_store.py"

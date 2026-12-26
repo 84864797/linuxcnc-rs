@@ -1,0 +1,14 @@
+[package]
+name = "gmoccapy"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+description = "Rust port of GMOCCAPY INI configuration and preference logic"
+
+[lib]
+name = "gmoccapy"
+path = "lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+linuxcnc-inifile = { path = "../inifile" }

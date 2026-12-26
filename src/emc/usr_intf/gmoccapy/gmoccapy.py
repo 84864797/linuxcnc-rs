@@ -5826,6 +5826,106 @@ class gmoccapy(object):
 # Hal Pin Handling End
 # =========================================================
 
+# Delegate deterministic layout / helper logic to Rust when libgmoccapy.so is
+# available; the original Python implementations above remain intact for
+# LINUXCNC_GMOCCAPY=0 and are used as fallback.
+try:
+    import gmoccapy_rust
+except ImportError:
+    gmoccapy_rust = None
+
+if gmoccapy_rust is not None and gmoccapy_rust.available():
+    _orig_joint_dic = gmoccapy._get_joint_from_joint_axis_dic
+    _orig_jog_mode = gmoccapy._get_jog_mode
+    _orig_joint_index = gmoccapy._get_joint_no_or_axis_index
+    _orig_dro_order = gmoccapy._get_DRO_order
+    _orig_rgba = gmoccapy._get_RGBA_color
+    _orig_arrange_jog = gmoccapy._arrange_jog_button
+    _orig_arrange_jog_axis = gmoccapy._arrange_jog_button_by_axis
+    _orig_arrange_joint = gmoccapy._arrange_joint_button
+
+    def _rust_enabled(self):
+        return getattr(self, "_gmoccapy_rust", True)
+
+    def _get_joint_from_joint_axis_dic_rust(self, value):
+        if _rust_enabled(self):
+            key = gmoccapy_rust.ui_call("get_joint_from_joint_axis_dic", {
+                "dic": self.joint_axis_dic, "double": self.double_axis_letter, "value": value})
+            if key is not None:
+                return key if key in self.joint_axis_dic else int(key)
+        return _orig_joint_dic(self, value)
+
+    def _get_jog_mode_rust(self):
+        if _rust_enabled(self):
+            return int(gmoccapy_rust.ui_call("get_jog_mode", {"motion_mode": self.stat.motion_mode}))
+        return _orig_jog_mode(self)
+
+    def _get_joint_no_or_axis_index_rust(self, button_name):
+        if _rust_enabled(self):
+            index = gmoccapy_rust.ui_call("get_joint_no_or_axis_index", {
+                "dic": self.joint_axis_dic, "double": self.double_axis_letter,
+                "all_homed": self.all_homed, "motion_mode": self.stat.motion_mode,
+                "button_name": button_name})
+            if index is not None:
+                if isinstance(index, str) and index in self.joint_axis_dic:
+                    return index
+                return int(index)
+        return _orig_joint_index(self, button_name)
+
+    def _get_DRO_order_rust(self):
+        if _rust_enabled(self):
+            return gmoccapy_rust.ui_call("get_dro_order", {"keys": list(self.dro_dic.keys())})
+        return _orig_dro_order(self)
+
+    def _get_RGBA_color_rust(self, color_str):
+        if _rust_enabled(self):
+            res = gmoccapy_rust.ui_call("rgba_color", {"color": color_str})
+            if res is not None:
+                return Gdk.RGBA(*res)
+        return _orig_rgba(self, color_str)
+
+    def _apply_layout_calls(self, calls, grid, widget_dict):
+        for entry in calls:
+            if entry[0] == "attach":
+                grid.attach(widget_dict[entry[1]], *map(int, entry[2:6]))
+            else:
+                grid.show_all()
+
+    def _arrange_jog_button_rust(self):
+        if _rust_enabled(self):
+            calls = gmoccapy_rust.ui_call("arrange_jog_button", {
+                "axis_list": self.axis_list, "lathe_mode": self.lathe_mode,
+                "dro_count": len(self.dro_dic), "button_names": list(self.jog_button_dic.keys())})
+            if calls is not None:
+                _apply_layout_calls(self, calls, self.widgets.grid_jog_btn_axes, self.jog_button_dic)
+                return
+        return _orig_arrange_jog(self)
+
+    def _arrange_jog_button_by_axis_rust(self):
+        if _rust_enabled(self):
+            calls = gmoccapy_rust.ui_call("arrange_jog_button_by_axis", {
+                "dro_count": len(self.dro_dic), "button_names": list(self.jog_button_dic.keys())})
+            if calls is not None:
+                _apply_layout_calls(self, calls, self.widgets.grid_jog_btn_axes, self.jog_button_dic)
+                return
+        return _orig_arrange_jog_axis(self)
+
+    def _arrange_joint_button_rust(self):
+        if _rust_enabled(self):
+            calls = gmoccapy_rust.ui_call("arrange_joint_button", {"joints": self.stat.joints})
+            if calls is not None:
+                _apply_layout_calls(self, calls, self.widgets.grid_jog_btn_joints, self.joints_button_dic)
+                return
+        return _orig_arrange_joint(self)
+
+    gmoccapy._get_joint_from_joint_axis_dic = _get_joint_from_joint_axis_dic_rust
+    gmoccapy._get_jog_mode = _get_jog_mode_rust
+    gmoccapy._get_joint_no_or_axis_index = _get_joint_no_or_axis_index_rust
+    gmoccapy._get_DRO_order = _get_DRO_order_rust
+    gmoccapy._get_RGBA_color = _get_RGBA_color_rust
+    gmoccapy._arrange_jog_button = _arrange_jog_button_rust
+    gmoccapy._arrange_jog_button_by_axis = _arrange_jog_button_by_axis_rust
+    gmoccapy._arrange_joint_button = _arrange_joint_button_rust
 if __name__ == "__main__":
     # Set up the base logger
     #   We have do do this before importing other modules because on import
@@ -5896,4 +5996,3 @@ if __name__ == "__main__":
 
     # start the event loop
     Gtk.main()
-

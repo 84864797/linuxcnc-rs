@@ -530,7 +530,20 @@ $(PV_CACHE): pathview/src/lib.rs $(filter-out pathview/src/lib.rs,$(wildcard pat
 	$(Q)unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS; . ./rust/toolchain.sh && \
 	    rustc --edition=2021 --crate-type cdylib --crate-name pathview_cache -C opt-level=3 -o $@ $<
 
-userspace: $(TARGETS) $(PV_CACHE)
+AXISGL_LIB := ../lib/python/libaxisgl.so
+$(AXISGL_LIB): rust/axisgl/lib.rs $(wildcard rust/axisgl/*.rs) rust/toolchain.sh ../rust-toolchain
+	$(Q)unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS; . ./rust/toolchain.sh && \
+	    rustc --edition=2021 --crate-type cdylib --crate-name axisgl -C opt-level=3 -o $@ rust/axisgl/lib.rs
+
+GMOCCAPY_LIB := ../lib/python/libgmoccapy.so
+$(GMOCCAPY_LIB): rust/gmoccapy/lib.rs $(wildcard rust/gmoccapy/*.rs) rust/gmoccapy/Cargo.toml \
+                 rust/inifile/src/lib.rs rust/inifile/Cargo.toml Cargo.toml Cargo.lock \
+                 rust/toolchain.sh ../rust-toolchain
+	$(Q)unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS; . ./rust/toolchain.sh && \
+	    cargo build --target-dir target --offline --locked --manifest-path Cargo.toml -p gmoccapy --release && \
+	    cp target/release/libgmoccapy.so $@
+
+userspace: $(TARGETS) $(PV_CACHE) $(AXISGL_LIB) $(GMOCCAPY_LIB)
 
 pythonclean:
 	rm -f $(PYTARGETS)
@@ -776,7 +789,7 @@ install-kernel-indep: install-dirs
 	$(FILE) ../src/hal/drivers/mesa-hostmot2/modbus/*.tmpl  $(DESTDIR)$(prefix)/share/linuxcnc/
 
 install-kernel-indep: install-python
-install-python: install-dirs $(PV_CACHE)
+install-python: install-dirs $(PV_CACHE) $(AXISGL_LIB) $(GMOCCAPY_LIB)
 	$(DIR) $(DESTDIR)$(SITEPY) $(DESTDIR)$(SITEPY)/rs274
 	$(DIR) $(DESTDIR)$(SITEPY)/touchy
 	$(DIR) $(DESTDIR)$(SITEPY)/gscreen

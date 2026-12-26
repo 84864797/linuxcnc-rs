@@ -19,12 +19,19 @@
 
 """
 import os
+try:
+    import gmoccapy_rust
+except ImportError:
+    gmoccapy_rust = None
 
 from gi.repository import GObject
 from gi.repository import Gtk
 
 
 def find_valid_icon_themes(search_paths):
+    if gmoccapy_rust is not None and gmoccapy_rust.available():
+        return [tuple(item) for item in gmoccapy_rust.ui_call(
+            "find_valid_icon_themes", {"paths": list(search_paths)})]
     valid_icon_themes = [
         # path, name
     ]

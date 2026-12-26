@@ -1,0 +1,24 @@
+[package]
+name = "gmoccapy-gtk"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+description = "GTK3 entry point and main loop for GMOCCAPY built with gtk-rs"
+
+[lib]
+name = "gmoccapy_gtk"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "gmoccapy-rs"
+path = "src/main.rs"
+
+[dependencies]
+gtk = "0.19"
+glib = "0.22"
+libc = "0.2"
+
+[dev-dependencies]
+serde_json = "1"
+
+[workspace]

@@ -13,6 +13,10 @@
 
 
 import os, configparser
+try:
+    import gmoccapy_rust
+except ImportError:
+    gmoccapy_rust = None
 
 cp = configparser.RawConfigParser
 class preferences(cp):
@@ -25,6 +29,7 @@ class preferences(cp):
     }
 
     def __init__(self, path = None):
+        self._rust = gmoccapy_rust if gmoccapy_rust and gmoccapy_rust.available() else None
         cp.__init__(self)
         if not path:
             path = "~/.gmoccapy_preferences"
@@ -34,11 +39,18 @@ class preferences(cp):
     def getpref(self, option, default = False, type = bool):
         m = self.types.get(type)
         try:
+            if self._rust and type in (bool, float, int, str):
+                raw = cp.get(self, "DEFAULT", option)
+                if isinstance(raw, str):
+                    value = self._rust.convert_pref(raw, type)
+                    if value is not None:
+                        return value
             o = m(self, "DEFAULT", option)
         except Exception as detail:
             print(detail)
             self.set("DEFAULT", option, default)
-            self.write(open(self.fn, "w"))
+            with open(self.fn, "w") as stream:
+                self.write(stream)
             if type in(bool, float, int):
                 o = type(default)
             else:
@@ -47,4 +59,5 @@ class preferences(cp):
 
     def putpref(self, option, value, type = str):
         self.set("DEFAULT", option, type(value))
-        self.write(open(self.fn, "w"))
+        with open(self.fn, "w") as stream:
+            self.write(stream)

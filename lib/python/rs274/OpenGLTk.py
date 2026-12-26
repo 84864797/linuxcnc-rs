@@ -15,6 +15,7 @@ import math
 import os
 import _togl
 import glnav
+import axisgl
 import itertools
 
 from tkinter import _default_root
@@ -319,20 +320,35 @@ http://www.yorvic.york.ac.uk/~mjh/
         if not self.initialised: return
         self.activate()
 
-        glPushMatrix()          # Protect our matrix
+        if axisgl.available():
+            axisgl.push_matrix()
+        else:
+            glPushMatrix()          # Protect our matrix
         self.update_idletasks()
         self.activate()
         w = self.winfo_width()
         h = self.winfo_height()
-        glViewport(0, 0, w, h)
+        if axisgl.available():
+            axisgl.viewport(0, 0, w, h)
+        else:
+            glViewport(0, 0, w, h)
 
         # Clear the background and depth buffer.
-        glClearColor(self.r_back, self.g_back, self.b_back, 0.)
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+        if axisgl.available():
+            axisgl.clear_color(self.r_back, self.g_back, self.b_back, 0.)
+            axisgl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+        else:
+            glClearColor(self.r_back, self.g_back, self.b_back, 0.)
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
 
-        glMatrixMode(GL_PROJECTION)
-        glLoadIdentity()
-        gluPerspective(self.fovy, float(w)/float(h), self.near, self.far)
+        if axisgl.available():
+            axisgl.matrix_mode(GL_PROJECTION)
+            axisgl.load_identity()
+            axisgl.glu_perspective(self.fovy, float(w)/float(h), self.near, self.far)
+        else:
+            glMatrixMode(GL_PROJECTION)
+            glLoadIdentity()
+            gluPerspective(self.fovy, float(w)/float(h), self.near, self.far)
 
         if 0:
             # Now translate the scene origin away from the world origin
@@ -342,15 +358,25 @@ http://www.yorvic.york.ac.uk/~mjh/
             glTranslatef(-self.xcenter, -self.ycenter, -(self.zcenter+self.distance))
             glMultMatrixd(mat)
         else:
-            gluLookAt(self.xcenter, self.ycenter, self.zcenter + self.distance,
-                self.xcenter, self.ycenter, self.zcenter,
-                0., 1., 0.)
-            glMatrixMode(GL_MODELVIEW)
+            if axisgl.available():
+                axisgl.glu_look_at(self.xcenter, self.ycenter, self.zcenter + self.distance,
+                    self.xcenter, self.ycenter, self.zcenter,
+                    0., 1., 0.)
+                axisgl.matrix_mode(GL_MODELVIEW)
+            else:
+                gluLookAt(self.xcenter, self.ycenter, self.zcenter + self.distance,
+                    self.xcenter, self.ycenter, self.zcenter,
+                    0., 1., 0.)
+                glMatrixMode(GL_MODELVIEW)
     
         # Call objects redraw method.
         self.redraw()
-        glFlush()               # Tidy up
-        glPopMatrix()           # Restore the matrix
+        if axisgl.available():
+            axisgl.flush()
+            axisgl.pop_matrix()
+        else:
+            glFlush()               # Tidy up
+            glPopMatrix()           # Restore the matrix
 
         self.swapbuffers()
 

@@ -15,7 +15,60 @@
 //    Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 #include <Python.h>
 #include <emc/usr_intf/axis/extensions/togl.c>
+#include <dlfcn.h>
+#include <stdlib.h>
+#include "axisgl_bridge.h"
 static int first_time = 1;
+
+axisgl_create_x11_fn axisgl_p_create_x11 = NULL;
+axisgl_make_current_fn axisgl_p_make_current = NULL;
+axisgl_swap_buffers_fn axisgl_p_swap_buffers = NULL;
+axisgl_resize_fn axisgl_p_resize = NULL;
+axisgl_destroy_fn axisgl_p_destroy = NULL;
+AxisGlTkFns axisgl_tk_fns;
+
+static Display *axisgl_tk_display(void *w) { return Tk_Display((Tk_Window)w); }
+static int axisgl_tk_screen_number(void *w) { return Tk_ScreenNumber((Tk_Window)w); }
+static unsigned long axisgl_tk_window_id(void *w) { return Tk_WindowId((Tk_Window)w); }
+static int axisgl_tk_width(void *w) { return Tk_Width((Tk_Window)w); }
+static int axisgl_tk_height(void *w) { return Tk_Height((Tk_Window)w); }
+static Visual *axisgl_tk_visual(void *w) { return Tk_Visual((Tk_Window)w); }
+static Colormap axisgl_tk_colormap(void *w) { return Tk_Colormap((Tk_Window)w); }
+static void axisgl_tk_set_window_visual(void *w, Visual *v, int depth, Colormap c) {
+    Tk_SetWindowVisual((Tk_Window)w, v, depth, c);
+}
+
+static void axisgl_load(void) {
+    static int attempted = 0;
+    const char *env = getenv("LINUXCNC_AXISGL");
+    if (attempted || (env && strcmp(env, "0") == 0)) return;
+    attempted = 1;
+    void *h = dlopen("$ORIGIN/libaxisgl.so", RTLD_NOW | RTLD_LOCAL);
+    if (!h) return;
+    axisgl_p_create_x11 = (axisgl_create_x11_fn)dlsym(h, "axisgl_togl_create_x11");
+    axisgl_p_make_current = (axisgl_make_current_fn)dlsym(h, "axisgl_togl_make_current");
+    axisgl_p_swap_buffers = (axisgl_swap_buffers_fn)dlsym(h, "axisgl_togl_swap_buffers");
+    axisgl_p_resize = (axisgl_resize_fn)dlsym(h, "axisgl_togl_resize");
+    axisgl_p_destroy = (axisgl_destroy_fn)dlsym(h, "axisgl_togl_destroy");
+    if (!axisgl_p_create_x11 || !axisgl_p_make_current || !axisgl_p_swap_buffers ||
+        !axisgl_p_resize || !axisgl_p_destroy) {
+        axisgl_p_create_x11 = NULL;
+        axisgl_p_make_current = NULL;
+        axisgl_p_swap_buffers = NULL;
+        axisgl_p_resize = NULL;
+        axisgl_p_destroy = NULL;
+        dlclose(h);
+        return;
+    }
+    axisgl_tk_fns.tk_display = axisgl_tk_display;
+    axisgl_tk_fns.tk_screen_number = axisgl_tk_screen_number;
+    axisgl_tk_fns.tk_window_id = axisgl_tk_window_id;
+    axisgl_tk_fns.tk_width = axisgl_tk_width;
+    axisgl_tk_fns.tk_height = axisgl_tk_height;
+    axisgl_tk_fns.tk_visual = axisgl_tk_visual;
+    axisgl_tk_fns.tk_colormap = axisgl_tk_colormap;
+    axisgl_tk_fns.tk_set_window_visual = axisgl_tk_set_window_visual;
+}
 
 static Tcl_Interp *get_interpreter(PyObject *tkapp) {
     PyObject *interpaddrobj = PyObject_CallMethod(tkapp, "interpaddr", NULL);
@@ -27,6 +80,7 @@ static Tcl_Interp *get_interpreter(PyObject *tkapp) {
 }
 
 PyObject *install(PyObject *s, PyObject *arg) {
+    axisgl_load();
     Tcl_Interp *trp = get_interpreter(arg);
     if(!trp) {
         PyErr_SetString(PyExc_TypeError, "get_interpreter() returned NULL");

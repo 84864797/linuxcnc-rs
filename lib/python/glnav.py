@@ -4,6 +4,7 @@ import sys
 
 from OpenGL.GL import *
 from OpenGL.GLU import *
+import axisgl
 
 def use_pango_font(font, start, count, will_call_prepost=False):
     import gi
@@ -101,6 +102,13 @@ def pango_font_post():
     glPopAttrib()
 
 def glTranslateScene(w, s, x, y, mousex, mousey):
+    if axisgl.available():
+        axisgl.matrix_mode(GL_MODELVIEW)
+        mat = axisgl.get_doublev(GL_MODELVIEW_MATRIX)
+        axisgl.load_identity()
+        axisgl.translatef(s * (x - mousex), s * (mousey - y), 0.0)
+        axisgl.mult_matrixd(mat)
+        return
     glMatrixMode(GL_MODELVIEW)
     mat = glGetDoublev(GL_MODELVIEW_MATRIX)
     glLoadIdentity()
@@ -120,17 +128,28 @@ def glRotateScene(w, s, xcenter, ycenter, zcenter, x, y, mousex, mousey):
     lat = min(w.maxlat, max(w.minlat, w.lat + (y - mousey) * .5))
     lon = (w.lon + (x - mousex) * .5) % 360
 
-    glMatrixMode(GL_MODELVIEW)
+    if axisgl.available():
+        axisgl.matrix_mode(GL_MODELVIEW)
+        axisgl.translatef(xcenter, ycenter, zcenter)
+        mat = axisgl.get_doublev(GL_MODELVIEW_MATRIX)
+        axisgl.load_identity()
+        tx, ty, tz = mat[3][:3]
+        axisgl.translatef(tx, ty, tz)
+        axisgl.rotatef(snap(lat), *w.rotation_vectors[0])
+        axisgl.rotatef(snap(lon), *w.rotation_vectors[1])
+        axisgl.translatef(-xcenter, -ycenter, -zcenter)
+    else:
+        glMatrixMode(GL_MODELVIEW)
 
-    glTranslatef(xcenter, ycenter, zcenter)
-    mat = glGetDoublev(GL_MODELVIEW_MATRIX)
+        glTranslatef(xcenter, ycenter, zcenter)
+        mat = glGetDoublev(GL_MODELVIEW_MATRIX)
 
-    glLoadIdentity()
-    tx, ty, tz = mat[3][:3]
-    glTranslatef(tx, ty, tz)
-    glRotatef(snap(lat), *w.rotation_vectors[0])
-    glRotatef(snap(lon), *w.rotation_vectors[1])
-    glTranslatef(-xcenter, -ycenter, -zcenter)
+        glLoadIdentity()
+        tx, ty, tz = mat[3][:3]
+        glTranslatef(tx, ty, tz)
+        glRotatef(snap(lat), *w.rotation_vectors[0])
+        glRotatef(snap(lon), *w.rotation_vectors[1])
+        glTranslatef(-xcenter, -ycenter, -zcenter)
     w.lat = lat
     w.lon = lon
 
@@ -151,6 +170,28 @@ def glDistFromLine(x, p1, p2):
 def v3distsq(a,b):
     d = ( a[0] - b[0], a[1] - b[1], a[2] - b[2] )
     return d[0]*d[0] + d[1]*d[1] + d[2]*d[2]
+
+def _rotatef(angle, x, y, z):
+    if axisgl.available():
+        axisgl.rotatef(angle, x, y, z)
+    else:
+        glRotatef(angle, x, y, z)
+
+def _translatef(x, y, z):
+    if axisgl.available():
+        axisgl.translatef(x, y, z)
+    else:
+        glTranslatef(x, y, z)
+
+def _glu_project(x, y, z):
+    if axisgl.available():
+        return axisgl.glu_project(x, y, z)
+    return gluProject(x, y, z)
+
+def _glu_unproject(x, y, z):
+    if axisgl.available():
+        return axisgl.glu_unproject(x, y, z)
+    return gluUnProject(x, y, z)
 
 class GlNavBase:
     rotation_vectors = [(1.,0.,0.), (0., 0., 1.)]
@@ -201,15 +242,18 @@ class GlNavBase:
         Also switch on the depth buffer."""
 
         self.activate()
-        glLightfv(GL_LIGHT0, GL_POSITION, (1, -1, 1, 0))
-        glLightfv(GL_LIGHT0, GL_AMBIENT, (.4, .4, .4, 1))
-        glLightfv(GL_LIGHT0, GL_DIFFUSE, (.6, .6, .6, 1))
-        glEnable(GL_LIGHTING)
-        glEnable(GL_LIGHT0)
-        glDepthFunc(GL_LESS)
-        glEnable(GL_DEPTH_TEST)
-        glMatrixMode(GL_MODELVIEW)
-        glLoadIdentity()
+        if axisgl.available():
+            axisgl.basic_lighting()
+        else:
+            glLightfv(GL_LIGHT0, GL_POSITION, (1, -1, 1, 0))
+            glLightfv(GL_LIGHT0, GL_AMBIENT, (.4, .4, .4, 1))
+            glLightfv(GL_LIGHT0, GL_DIFFUSE, (.6, .6, .6, 1))
+            glEnable(GL_LIGHTING)
+            glEnable(GL_LIGHT0)
+            glDepthFunc(GL_LESS)
+            glEnable(GL_DEPTH_TEST)
+            glMatrixMode(GL_MODELVIEW)
+            glLoadIdentity()
 
 
     def set_background(self, r, g, b):
@@ -266,8 +310,12 @@ class GlNavBase:
     def reset(self):
         """Reset rotation matrix for this widget."""
 
-        glMatrixMode(GL_MODELVIEW)
-        glLoadIdentity()
+        if axisgl.available():
+            axisgl.matrix_mode(GL_MODELVIEW)
+            axisgl.load_identity()
+        else:
+            glMatrixMode(GL_MODELVIEW)
+            glLoadIdentity()
         self._redraw()
         # zero the translations - we will be recentering
         self._totalx = 0.0
@@ -316,8 +364,8 @@ class GlNavBase:
         # Scale mouse translations to object viewplane so object tracks with mouse
         win_height = max( 1,self.winfo_height() )
         obj_c     = ( self.xcenter, self.ycenter, self.zcenter )
-        win     = gluProject( obj_c[0], obj_c[1], obj_c[2])
-        obj     = gluUnProject( win[0], win[1] + 0.5 * win_height, win[2])
+        win     = _glu_project( obj_c[0], obj_c[1], obj_c[2])
+        obj     = _glu_unproject( win[0], win[1] + 0.5 * win_height, win[2])
         dist       = math.sqrt( v3distsq( obj, obj_c ) )
         scale     = abs( dist / ( 0.5 * win_height ) )
 
@@ -385,10 +433,10 @@ class GlNavBase:
 
     def set_view_x(self):
         self.reset()
-        glRotatef(-90, 0, 1, 0)
-        glRotatef(-90, 1, 0, 0)
+        _rotatef(-90, 0, 1, 0)
+        _rotatef(-90, 1, 0, 0)
         mid, size = self.extents_info()
-        glTranslatef(-mid[0], -mid[1], -mid[2])
+        _translatef(-mid[0], -mid[1], -mid[2])
         self.set_eyepoint_from_extents(size[1], size[2])
         self.perspective = False
         self.lat = -90
@@ -397,11 +445,11 @@ class GlNavBase:
 
     def set_view_y(self):
         self.reset()
-        glRotatef(-90, 1, 0, 0)
+        _rotatef(-90, 1, 0, 0)
         if self.is_lathe():
-            glRotatef(90, 0, 1, 0)
+            _rotatef(90, 0, 1, 0)
         mid, size = self.extents_info()
-        glTranslatef(-mid[0], -mid[1], -mid[2])
+        _translatef(-mid[0], -mid[1], -mid[2])
         self.set_eyepoint_from_extents(size[0], size[2])
         self.perspective = False
         self.lat = -90
@@ -411,10 +459,10 @@ class GlNavBase:
         # lathe backtool display
     def set_view_y2(self):
         self.reset()
-        glRotatef(90, 1, 0, 0)
-        glRotatef(90, 0, 1, 0)
+        _rotatef(90, 1, 0, 0)
+        _rotatef(90, 0, 1, 0)
         mid, size = self.extents_info()
-        glTranslatef(-mid[0], -mid[1], -mid[2])
+        _translatef(-mid[0], -mid[1], -mid[2])
         self.set_eyepoint_from_extents(size[0], size[2])
         self.perspective = False
         self.lat = -90
@@ -424,7 +472,7 @@ class GlNavBase:
     def set_view_z(self):
         self.reset()
         mid, size = self.extents_info()
-        glTranslatef(-mid[0], -mid[1], -mid[2])
+        _translatef(-mid[0], -mid[1], -mid[2])
         self.set_eyepoint_from_extents(size[0], size[1])
         self.perspective = False
         self.lat = self.lon = 0
@@ -432,9 +480,9 @@ class GlNavBase:
 
     def set_view_z2(self):
         self.reset()
-        glRotatef(-90, 0, 0, 1)
+        _rotatef(-90, 0, 0, 1)
         mid, size = self.extents_info()
-        glTranslatef(-mid[0], -mid[1], -mid[2])
+        _translatef(-mid[0], -mid[1], -mid[2])
         self.set_eyepoint_from_extents(size[1], size[0])
         self.perspective = False
         self.lat = 0
@@ -445,7 +493,7 @@ class GlNavBase:
         self.reset()
         self.perspective = True
         mid, size = self.extents_info()
-        glTranslatef(-mid[0], -mid[1], -mid[2])
+        _translatef(-mid[0], -mid[1], -mid[2])
         size = (size[0] ** 2 + size[1] ** 2 + size[2] ** 2) ** .5
         if size > 1e99: size = 5. # in case there are no moves in the preview
         w = self.winfo_width()

@@ -27,6 +27,12 @@
 from linuxcnc import ini
 import os
 import operator
+import sys
+
+try:
+    import gmoccapy_rust
+except ImportError:
+    gmoccapy_rust = None
 
 # Set up logging
 from qtvcp import logger
@@ -45,6 +51,7 @@ class GetIniInfo:
         if not self.inifile:
             LOG.critical("Error, no INI File given !!")
             sys.exit()
+        self._rust = gmoccapy_rust.IniInfo(inipath, CONFIGPATH) if gmoccapy_rust and gmoccapy_rust.available() else None
 
     def get_cycle_time(self):
         temp = self.inifile.find("DISPLAY", "CYCLE_TIME")
@@ -474,3 +481,18 @@ class GetIniInfo:
         if temp:
             LOG.info("USER_CSS_FILE = " + temp)
         return temp
+
+
+# Delegate config queries to Rust when libgmoccapy.so is available; the
+# original Python implementations above remain intact for LINUXCNC_GMOCCAPY=0.
+if gmoccapy_rust is not None and gmoccapy_rust.available():
+    _rust_methods = gmoccapy_rust.METHODS
+    _python_methods = {name: getattr(GetIniInfo, name) for name in _rust_methods}
+    def _make_rust_method(name):
+        def _call(self):
+            if getattr(self, "_rust", None):
+                return self._rust.call(name)
+            return _python_methods[name](self)
+        return _call
+    for _name in _rust_methods:
+        setattr(GetIniInfo, _name, _make_rust_method(_name))

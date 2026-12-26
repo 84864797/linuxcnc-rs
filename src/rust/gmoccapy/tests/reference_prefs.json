@@ -1,0 +1,139 @@
+[
+ {
+  "after": "[DEFAULT]\nflag = False\nnum = 10\nratio = 1.5\nlabel = sans 10\n\n",
+  "contents": "",
+  "name": "empty",
+  "queries": [
+   [
+    "flag",
+    false,
+    "bool",
+    false
+   ],
+   [
+    "num",
+    10,
+    "int",
+    10
+   ],
+   [
+    "ratio",
+    1.5,
+    "float",
+    1.5
+   ],
+   [
+    "label",
+    "sans 10",
+    "str",
+    "sans 10"
+   ]
+  ]
+ },
+ {
+  "after": "[DEFAULT]\nflag = yes\nnum = 42\nratio = 0.25\nlabel = sans 12\n",
+  "contents": "[DEFAULT]\nflag = yes\nnum = 42\nratio = 0.25\nlabel = sans 12\n",
+  "name": "values",
+  "queries": [
+   [
+    "flag",
+    false,
+    "bool",
+    true
+   ],
+   [
+    "num",
+    10,
+    "int",
+    42
+   ],
+   [
+    "ratio",
+    1.5,
+    "float",
+    0.25
+   ],
+   [
+    "label",
+    "sans 10",
+    "str",
+    "sans 12"
+   ]
+  ]
+ },
+ {
+  "after": "[DEFAULT]\nflag = Off\nnum = -7\nratio = 3\nlabel = fallback\n\n",
+  "contents": "[DEFAULT]\nflag = Off\nnum = -7\nratio = 3\n",
+  "name": "mixed",
+  "queries": [
+   [
+    "flag",
+    true,
+    "bool",
+    false
+   ],
+   [
+    "num",
+    0,
+    "int",
+    -7
+   ],
+   [
+    "ratio",
+    0.0,
+    "float",
+    3.0
+   ],
+   [
+    "label",
+    "fallback",
+    "str",
+    "fallback"
+   ]
+  ]
+ },
+ {
+  "after": "[DEFAULT]\nflag = True\nnum = 5\nratio = 2.5\n\n",
+  "contents": "[DEFAULT]\nflag = maybe\nnum = abc\nratio = bad\n",
+  "name": "invalid",
+  "queries": [
+   [
+    "flag",
+    true,
+    "bool",
+    true
+   ],
+   [
+    "num",
+    5,
+    "int",
+    5
+   ],
+   [
+    "ratio",
+    2.5,
+    "float",
+    2.5
+   ]
+  ]
+ },
+ {
+  "after": "[DEFAULT]\nflag = true\nnum = 3\n\n",
+  "contents": "[DEFAULT]\n# flag = yes\n; num = 99\nflag = true\n",
+  "name": "comments",
+  "queries": [
+   [
+    "flag",
+    false,
+    "bool",
+    true
+   ],
+   [
+    "num",
+    3,
+    "int",
+    3
+   ]
+  ]
+ }
+]
